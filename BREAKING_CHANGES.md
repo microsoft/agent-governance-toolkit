@@ -27,7 +27,9 @@ body ran. `with_telemetry` could not rebuild the runtime and kept the old sink
 without saying so, so the installed sink received no events. The
 `system_prompt_file` rejection in the manifest constructors was bypassed.
 Removing the constructor closes all three for every control. The retargeted
-0.4.0-beta.0 crate was not published, so no deprecation window is kept.
+0.4.0-beta.0 crate was not published, so no deprecation window is kept. The
+five .NET host packages move to 0.4.0-beta.1 with the Rust SDK; their code is
+unchanged.
 
 **How to update:**
 
