@@ -175,3 +175,53 @@ def test_get_by_id_propagates_backend_error():
 def test_get_by_id_missing_returns_none():
     adapter = _adapter()
     assert adapter.get_by_id("does-not-exist") is None
+
+
+def test_legacy_metadata_episode_id_does_not_override_record_id():
+    """A user metadata key named episode_id never becomes the episode's identity.
+
+    Before this adapter reserved the name, a caller could store
+    ``metadata={"episode_id": ...}``. Preferring that value on a read returned
+    the wrong identity, and a later update or delete by the returned id could
+    target another record. The Chroma record id wins on both read paths.
+    """
+    collection = FakeCollection()
+    collection.records["rec-1"] = {
+        "episode_id": "other-id",
+        "goal": "g",
+        "action": "a",
+        "result": "r",
+        "reflection": "f",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+    }
+    collection.records["other-id"] = {
+        "goal": "g2",
+        "action": "a2",
+        "result": "r2",
+        "reflection": "f2",
+        "timestamp": "2026-01-02T00:00:00+00:00",
+    }
+    adapter = ChromaDBAdapter.__new__(ChromaDBAdapter)
+    adapter.collection = collection
+
+    by_id = adapter.get_by_id("rec-1")
+    assert by_id.episode_id == "rec-1"
+    assert "episode_id" not in by_id.metadata
+
+    retrieved = {ep.episode_id for ep in adapter.retrieve(limit=10)}
+    assert retrieved == {"rec-1", "other-id"}
+
+    assert adapter.delete(by_id.episode_id) is True
+    assert "rec-1" not in collection.records
+    assert "other-id" in collection.records
+
+
+def test_store_does_not_copy_episode_id_into_metadata():
+    collection = FakeCollection()
+    adapter = ChromaDBAdapter.__new__(ChromaDBAdapter)
+    adapter.collection = collection
+    episode = Episode(goal="g", action="a", result="r", reflection="f", metadata={"episode_id": "user-value", "k": "v"})
+    stored = adapter.store(episode, embedding=np.zeros(3))
+    assert "episode_id" not in collection.records[stored]
+    assert collection.records[stored]["k"] == "v"
+    assert adapter.get_by_id(stored).episode_id == stored
