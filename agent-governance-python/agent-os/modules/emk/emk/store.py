@@ -194,16 +194,15 @@ try:
         _RESERVED_KEYS = ('episode_id', 'goal', 'action', 'result', 'reflection', 'timestamp')
 
         @staticmethod
-        def _to_metadata(episode: Episode, episode_id: str) -> Dict[str, Any]:
+        def _to_metadata(episode: Episode) -> Dict[str, Any]:
             """Flatten an episode into a Chroma metadata dict.
 
-            ``episode_id`` is persisted so a read rebuilds the episode with the
-            id it was stored under instead of letting the model regenerate one
-            from the normalized fields.
+            The Chroma record id is the episode's identity; it is not copied
+            into the metadata, and a user metadata key named ``episode_id`` is
+            dropped so it can never be mistaken for one.
             """
             return {
-                **episode.metadata,
-                "episode_id": episode_id,
+                **{k: v for k, v in episode.metadata.items() if k != "episode_id"},
                 "goal": episode.goal,
                 "action": episode.action,
                 "result": episode.result,
@@ -215,14 +214,17 @@ try:
         def _from_metadata(cls, record_id: str, metadata: Dict[str, Any]) -> Episode:
             """Rebuild an episode from a Chroma record.
 
-            Records written before ``episode_id`` was persisted carry no stored
-            id, so the Chroma record id is used for them.
+            The Chroma record id is the episode id on every read path. A
+            metadata key named ``episode_id`` is never trusted: a record
+            written before this adapter reserved that name could carry a user
+            value there, and returning it would hand back the wrong identity
+            and let a later ``update`` or ``delete`` target another record.
             """
             episode_metadata = {
                 k: v for k, v in metadata.items() if k not in cls._RESERVED_KEYS
             }
             return Episode(
-                episode_id=metadata.get("episode_id") or record_id,
+                episode_id=record_id,
                 goal=metadata.get("goal", ""),
                 action=metadata.get("action", ""),
                 result=metadata.get("result", ""),
@@ -256,7 +258,7 @@ try:
                 ids=[episode.episode_id],
                 documents=[text] if text else None,
                 embeddings=[embedding.tolist()] if embedding is not None else None,
-                metadatas=[self._to_metadata(episode, episode.episode_id)],
+                metadatas=[self._to_metadata(episode)],
             )
             return episode.episode_id
 
@@ -305,7 +307,7 @@ try:
                 return False
             self.collection.update(
                 ids=[episode_id],
-                metadatas=[self._to_metadata(episode, episode_id)],
+                metadatas=[self._to_metadata(episode)],
             )
             return True
 
