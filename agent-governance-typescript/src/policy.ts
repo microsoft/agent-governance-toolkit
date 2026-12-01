@@ -733,14 +733,20 @@ export class PolicyEngine {
 
   private isRateLimited(rule: PolicyRule): boolean {
     if (!rule.limit || !rule.name) return false;
-    const state = this._rateLimits.get(rule.name);
-    if (!state) return false;
-    if (Date.now() > state.resetAt) {
-      this._rateLimits.delete(rule.name);
-      return false;
-    }
     const { count } = parseLimit(rule.limit);
-    return state.count >= count;
+    // Calls already counted in the current window. With no window yet, or an
+    // elapsed one, nothing has been counted, but the limit still applies: a
+    // zero limit (e.g. "0/hour") blocks every call.
+    let used = 0;
+    const state = this._rateLimits.get(rule.name);
+    if (state) {
+      if (Date.now() > state.resetAt) {
+        this._rateLimits.delete(rule.name);
+      } else {
+        used = state.count;
+      }
+    }
+    return used >= count;
   }
 
   private incrementRateLimit(rule: PolicyRule): void {
