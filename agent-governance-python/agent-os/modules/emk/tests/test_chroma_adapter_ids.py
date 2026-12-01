@@ -211,7 +211,8 @@ def test_legacy_metadata_episode_id_does_not_override_record_id():
     retrieved = {ep.episode_id for ep in adapter.retrieve(limit=10)}
     assert retrieved == {"rec-1", "other-id"}
 
-    assert adapter.delete(by_id.episode_id) is True
+    deleted = adapter.delete(by_id.episode_id)
+    assert deleted is True
     assert "rec-1" not in collection.records
     assert "other-id" in collection.records
 
