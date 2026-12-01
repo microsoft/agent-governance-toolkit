@@ -163,37 +163,36 @@ class TestSQLPolicy:
     # ---------------------------------------------------------------
     # Newline-separated EXEC procedures - regression coverage
     #
-    # Under the pinned sqlglot (>=23,<24) these EXEC statements do not
-    # parse: sqlglot.parse raises ParseError and the validator's
-    # fail-closed handler denies the query. The ``\s+`` pattern over
-    # ``statement.sql().upper()`` is the backstop layer that applies
-    # only when a statement parses (e.g. under a future sqlglot that
-    # learns this syntax). These tests lock in the denial outcome
-    # itself, whichever layer produces it, so neither a parser upgrade
-    # nor a pattern refactor can silently regress it. They characterize
-    # the current, correct denial — they are not a bug report and
-    # assert no bypass exists.
+    # On the pinned sqlglot (23.17.0) no input below reaches the
+    # ``\s+`` dangerous-procedure regex:
+    #   - ``EXEC`` + newline: sqlglot.parse raises ParseError and the
+    #     validator's fail-closed handler denies the query.
+    #   - ``EXECUTE`` + newline: parses as an ``exp.Command`` and the
+    #     Command branch denies it (EXEC/EXECUTE commands are blocked).
+    # These tests pin the denial outcome on the sqlglot path, not the
+    # regex. The ``\s+`` pattern is exercised by the newline case in
+    # TestSQLPolicyFallback, the layer where it does the work.
     # ---------------------------------------------------------------
 
     def test_exec_newline_xp_cmdshell_blocked(self, sql_policy):
-        """EXEC + newline + xp_cmdshell is denied (ParseError fail-close today)."""
+        """EXEC + newline + xp_cmdshell is denied (ParseError fail-close)."""
         request = self.make_sql_request("EXEC\nxp_cmdshell 'whoami'")
         assert sql_policy.validator(request) is False
 
     def test_execute_newline_xp_cmdshell_blocked(self, sql_policy):
-        """EXECUTE + newline + xp_cmdshell is denied (ParseError fail-close today)."""
+        """EXECUTE + newline + xp_cmdshell is denied (parsed as a Command)."""
         request = self.make_sql_request("EXECUTE\nxp_cmdshell 'net user'")
         assert sql_policy.validator(request) is False
 
     def test_exec_newline_sp_configure_blocked(self, sql_policy):
-        """EXEC + newline + sp_configure is denied (ParseError fail-close today)."""
+        """EXEC + newline + sp_configure is denied (ParseError fail-close)."""
         request = self.make_sql_request(
             "EXEC\nsp_configure 'show advanced options', 1"
         )
         assert sql_policy.validator(request) is False
 
     def test_exec_newline_sp_addrolemember_blocked(self, sql_policy):
-        """EXEC + newline + sp_addrolemember is denied (ParseError fail-close today)."""
+        """EXEC + newline + sp_addrolemember is denied (ParseError fail-close)."""
         request = self.make_sql_request(
             "EXEC\nsp_addrolemember 'db_owner', 'attacker'"
         )
@@ -202,7 +201,7 @@ class TestSQLPolicy:
     def test_multiline_select_still_allowed(self, sql_policy):
         """A benign SELECT spanning newlines should remain allowed.
 
-        Confirms the deny layers (parse fail-close + proc pattern) do not
+        Confirms the deny layers (parse fail-close + Command branch) do not
         over-block ordinary multi-line queries.
         """
         request = self.make_sql_request(
@@ -323,6 +322,11 @@ class TestSQLPolicyFallback:
         """Fallback should block EXEC xp_cmdshell."""
         from agent_control_plane.policy_engine import _fallback_sql_check
         assert _fallback_sql_check("EXEC xp_cmdshell 'whoami'") is False
+
+    def test_fallback_blocks_exec_newline_xp_cmdshell(self):
+        """Fallback should block EXEC + newline + xp_cmdshell (the \\s+ pattern)."""
+        from agent_control_plane.policy_engine import _fallback_sql_check
+        assert _fallback_sql_check("EXEC\nxp_cmdshell 'whoami'") is False
 
     def test_fallback_blocks_update_without_where(self):
         """Fallback should block UPDATE without WHERE."""
