@@ -97,8 +97,7 @@ class GovernanceHooks(RunHooksBase[Any, Agent]):
         self, context: RunContextWrapper[Any], agent: Agent[Any], tool: Tool
     ) -> None:
         count = self._tool_call_counts.get(agent.name, 0) + 1
-        # These legacy hooks do not read context.tool_arguments, so
-        # argument-conditioned policies cannot be enforced on this path.
+        # These legacy hooks pass empty args and do not read context.tool_arguments.
         evaluation = self._session(agent.name).pre_tool_call(
             tool_name=tool.name,
             args={},
