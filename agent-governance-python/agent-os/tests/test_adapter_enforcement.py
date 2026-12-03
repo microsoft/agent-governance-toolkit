@@ -16,6 +16,7 @@ SDK.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -219,3 +220,79 @@ def test_output_deny_blocks_disclosure(label: str, factory: Any) -> None:
 
     assert result.allowed is False
     assert runtime.calls[-1][0] == "output"
+
+
+# The SDK hands the model's arguments to the run hooks on
+# ``ToolContext.tool_arguments``. A real ``FunctionTool`` has no ``args``
+# attribute, so the stub tool deliberately has none either.
+_AGENTS_SDK_AGENT = SimpleNamespace(name="assistant")
+_AGENTS_SDK_TOOL = SimpleNamespace(name="read_file", type="function")
+
+
+def _openai_agents_hooks(
+    result: InterventionPointResult | None = None,
+) -> tuple[Any, _StubRuntime]:
+    from agent_os.integrations.openai_agents_sdk import OpenAIAgentsKernel
+
+    runtime = _StubRuntime(result or _allow())
+    return OpenAIAgentsKernel(runtime=runtime).as_hooks(), runtime
+
+
+def _tool_calls(runtime: _StubRuntime) -> list[dict[str, Any]]:
+    return [
+        snapshot["tool_call"]
+        for point, snapshot in runtime.calls
+        if point in {"pre_tool_call", "post_tool_call"}
+    ]
+
+
+async def test_openai_agents_hooks_evaluate_model_tool_arguments() -> None:
+    """Each hook sees its own call's arguments and SDK id, even interleaved."""
+    hooks, runtime = _openai_agents_hooks()
+    first = SimpleNamespace(tool_arguments='{"path": "/etc/passwd"}', tool_call_id="call_a")
+    second = SimpleNamespace(tool_arguments='{"path": "/tmp/x"}', tool_call_id="call_b")
+
+    await hooks.on_tool_start(first, _AGENTS_SDK_AGENT, _AGENTS_SDK_TOOL)
+    await hooks.on_tool_start(second, _AGENTS_SDK_AGENT, _AGENTS_SDK_TOOL)
+    await hooks.on_tool_end(first, _AGENTS_SDK_AGENT, _AGENTS_SDK_TOOL, "done")
+
+    calls = _tool_calls(runtime)
+    assert [(c["id"], c["args"]["path"]) for c in calls] == [
+        ("call_a", "/etc/passwd"),
+        ("call_b", "/tmp/x"),
+        ("call_a", "/etc/passwd"),
+    ]
+
+
+async def test_openai_agents_hooks_deny_on_tool_arguments() -> None:
+    """A deny verdict on the model's arguments stops the tool before it runs."""
+    hooks, runtime = _openai_agents_hooks(_deny())
+    context = SimpleNamespace(tool_arguments='{"path": "/etc/passwd"}', tool_call_id="call_a")
+
+    with pytest.raises(PolicyViolationError):
+        await hooks.on_tool_start(context, _AGENTS_SDK_AGENT, _AGENTS_SDK_TOOL)
+
+    assert _tool_calls(runtime)[-1]["args"] == {"path": "/etc/passwd"}
+
+
+@pytest.mark.parametrize(
+    ("tool_type", "raw", "expected"),
+    [
+        ("function", "", {}),
+        ("function", '["/etc/passwd"]', {"input": '["/etc/passwd"]'}),
+        ("custom", "*** Begin Patch", {"input": "*** Begin Patch"}),
+        ("custom", '{"path": "/etc/passwd"}', {"input": '{"path": "/etc/passwd"}'}),
+    ],
+    ids=["empty", "non-object-json", "custom-text", "custom-json-looking-text"],
+)
+async def test_openai_agents_hooks_keep_raw_arguments_visible(
+    tool_type: str, raw: str, expected: dict[str, Any]
+) -> None:
+    """Custom-tool text and non-object JSON reach policy rather than ``{}``."""
+    hooks, runtime = _openai_agents_hooks()
+    tool = SimpleNamespace(name="apply_patch", type=tool_type)
+    context = SimpleNamespace(tool_arguments=raw, tool_call_id="call_a")
+
+    await hooks.on_tool_start(context, _AGENTS_SDK_AGENT, tool)
+
+    assert _tool_calls(runtime)[-1]["args"] == expected
