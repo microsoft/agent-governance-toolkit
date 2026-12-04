@@ -770,7 +770,7 @@ class AgentControlPlane:
         state = {
             "session_id": agent_context.session_id,
             "created_at": agent_context.created_at.isoformat(),
-            "permissions": {str(k): v.value for k, v in agent_context.permissions.items()},
+            "permissions": {k.value: v.value for k, v in agent_context.permissions.items()},
             "metadata": agent_context.metadata
         }
         
