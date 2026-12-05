@@ -15,6 +15,8 @@ Performs security validation on plugin directories:
 Integrates with sync-marketplace.py validation flow.
 """
 
+from __future__ import annotations
+
 import json
 import logging
 import re
