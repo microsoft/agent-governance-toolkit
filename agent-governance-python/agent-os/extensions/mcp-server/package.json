@@ -1,21 +1,21 @@
 {
   "name": "@microsoft/agentos-mcp-server",
   "version": "5.0.0",
-  "description": "Public Preview — AgentOS MCP Server for Claude Desktop: Build, deploy, and manage policy-compliant autonomous agents",
+  "description": "AgentOS MCP Server for Claude Desktop: Build, deploy, and manage policy-compliant autonomous agents",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
     "agentos-mcp": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc",
-    "dev": "tsc --watch",
+    "build": "node node_modules/@typescript/native/bin/tsc",
+    "dev": "node node_modules/@typescript/native/bin/tsc --watch",
     "start": "node dist/cli.js",
     "start:stdio": "node dist/cli.js --stdio",
     "test": "vitest run --passWithNoTests",
     "test:coverage": "vitest --coverage",
     "lint": "eslint src --ext .ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node node_modules/@typescript/native/bin/tsc --noEmit",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -39,20 +39,21 @@
     "node": ">=18.0.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.30.0",
-    "uuid": "14.0.2",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "uuid": "14.0.3",
     "winston": "3.19.0",
     "yaml": "2.9.1",
-    "zod": "4.6.5"
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/node": "26.6.2",
+    "@types/node": "26.6.6",
     "@types/uuid": "11.0.0",
-    "@typescript-eslint/eslint-plugin": "8.70.1",
-    "@typescript-eslint/parser": "8.70.0",
+    "@typescript/native": "npm:typescript@7.0.2",
+    "@typescript-eslint/eslint-plugin": "8.72.2",
+    "@typescript-eslint/parser": "8.72.2",
     "@vitest/coverage-v8": "4.1.10",
-    "eslint": "10.11.0",
-    "typescript": "6.0.3",
+    "eslint": "10.15.0",
+    "typescript": "npm:@typescript/typescript6@6.0.2",
     "vitest": "4.1.11"
   },
   "files": [

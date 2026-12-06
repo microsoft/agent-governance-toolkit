@@ -28,14 +28,8 @@ pub use tool::{
     UnsupportedFrameworkAdapter, UnsupportedFrameworkAdapterError,
 };
 
-/// Reject a manifest that declares `bundle_url`, `system_prompt_file` or
-/// `system_prompt_url`.
-///
-/// `agent-control-spec` 0.4.0-alpha.3 has no implementation of these
-/// pre-retarget fields and its open config maps accept them, so the feature
-/// would be silently absent. Every host constructor, the C ABI and the
-/// Python and Node bindings run this before building a runtime. See
-/// `docs/acs-retarget.md`, "Removed manifest fields".
+/// Reject unsupported `system_prompt_file` fields. The historical helper name
+/// remains, but alpha.4 implements and validates the two URL source fields.
 pub use agent_control_specification_core::reject_removed_manifest_fields;
 pub use agent_control_specification_core::reject_url_manifest_local_fields;
 
@@ -72,13 +66,22 @@ impl AnnotatorDispatcher for NoAnnotatorDispatcher {
 pub fn default_host_annotator_dispatcher(
     manifest: &Manifest,
 ) -> Result<Arc<dyn AnnotatorDispatcher>, RuntimeError> {
+    default_host_annotator_dispatcher_with_limits(manifest, Limits::default())
+}
+
+/// Select the host-safe annotator default with explicit artifact download limits.
+pub fn default_host_annotator_dispatcher_with_limits(
+    manifest: &Manifest,
+    limits: Limits,
+) -> Result<Arc<dyn AnnotatorDispatcher>, RuntimeError> {
     #[cfg(feature = "bundled-dispatchers")]
     {
         let _ = manifest;
-        Ok(agent_control_spec::dispatchers::default_annotator_dispatcher())
+        Ok(agent_control_spec::dispatchers::default_annotator_dispatcher_with_limits(limits))
     }
     #[cfg(not(feature = "bundled-dispatchers"))]
     {
+        let _ = limits;
         if manifest.annotators.is_empty() {
             Ok(Arc::new(NoAnnotatorDispatcher))
         } else {
@@ -96,6 +99,14 @@ pub fn default_host_annotator_dispatcher(
 pub fn default_host_policy_dispatcher(
     manifest: &Manifest,
 ) -> Result<Arc<dyn PolicyDispatcher>, RuntimeError> {
+    default_host_policy_dispatcher_with_limits(manifest, Limits::default())
+}
+
+/// Select the OPA policy default with explicit artifact download limits.
+pub fn default_host_policy_dispatcher_with_limits(
+    manifest: &Manifest,
+    limits: Limits,
+) -> Result<Arc<dyn PolicyDispatcher>, RuntimeError> {
     for (name, policy) in &manifest.policies {
         let engine = policy.engine_type();
         if engine != "rego" {
@@ -108,7 +119,7 @@ pub fn default_host_policy_dispatcher(
     // AGT's existing API promises OPA executable selection and bundle behavior.
     Ok(Arc::new(
         agent_control_spec::OpaPolicyDispatcher::with_runner(
-            agent_control_spec::OpaRegoRunner::from_environment(),
+            agent_control_spec::OpaRegoRunner::from_environment().with_limits(limits),
         ),
     ))
 }
@@ -348,14 +359,24 @@ pub fn policy_labels(manifest: &Manifest) -> JsonValue {
     JsonValue::Object(points)
 }
 
+/// Host-side handle over an `agent_control_spec::Runtime`.
+///
+/// Every `AgentControl` is built from a manifest through one of the
+/// `from_*` constructors, which run [`reject_removed_manifest_fields`] and
+/// keep the annotator dispatcher and [`Limits`] the runtime was built with.
+/// There is no constructor over a caller-built `Runtime`: the upstream
+/// runtime exposes no accessor for those inputs, so a control wrapping one
+/// could neither rebuild it for telemetry nor revalidate transforms against
+/// the caller's limits (see #3941).
 #[derive(Clone)]
 pub struct AgentControl {
     runtime: Runtime,
     approval_resolver: Option<ApprovalResolver>,
     /// Retained so [`AgentControl::with_telemetry`] can rebuild the
-    /// runtime. `agent_control_spec::Runtime` takes its telemetry sink at
-    /// construction and exposes no setter.
-    parts: Option<RuntimeParts>,
+    /// runtime and [`AgentControl::evaluate_intervention_point`] can
+    /// revalidate transforms. `agent_control_spec::Runtime` takes its
+    /// telemetry sink at construction and exposes no setter.
+    parts: RuntimeParts,
 }
 
 /// Construction inputs that the upstream runtime does not expose.
@@ -397,14 +418,6 @@ impl fmt::Debug for AgentControl {
 }
 
 impl AgentControl {
-    pub fn new(runtime: Runtime) -> Self {
-        Self {
-            runtime,
-            approval_resolver: None,
-            parts: None,
-        }
-    }
-
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, RuntimeError> {
         Self::from_path_with_dispatchers(path, None, None)
     }
@@ -442,15 +455,14 @@ impl AgentControl {
     /// policy input size, annotators per interception point), and the manifest
     /// `extends` URL fetch performed at load time.
     ///
-    /// It does **not** bound a dispatch time fetch. `agent-control-spec`
-    /// 0.4.0-alpha.3 constructs the bundled dispatchers without limits, so
-    /// any request an annotator dispatcher makes (an `llm` or `endpoint`
-    /// call) uses that crate's own defaults regardless of what is set here.
-    /// Do not rely on this to cap outbound requests from a dispatcher.
+    /// The bundled dispatchers also use these limits for pinned prompt and
+    /// bundle downloads. Inference calls retain their provider timeout
+    /// configuration. Custom dispatchers own their I/O limits.
     ///
     /// Fails closed with `runtime_error:manifest_invalid` when the manifest
-    /// declares a field the pinned engine dropped; see
-    /// [`reject_removed_manifest_fields`].
+    /// declares `system_prompt_file`, the one field the pinned engine still
+    /// does not support; `bundle_url` and `system_prompt_url` are accepted on a
+    /// pinned chain since alpha.4. See [`reject_removed_manifest_fields`].
     pub fn from_manifest_with_dispatchers_and_limits(
         manifest: Manifest,
         annotations: Option<Arc<dyn AnnotatorDispatcher>>,
@@ -458,49 +470,28 @@ impl AgentControl {
         limits: Limits,
     ) -> Result<Self, RuntimeError> {
         reject_removed_manifest_fields(&manifest)?;
-        // Falling back to the bundled annotator dispatcher would hand a
-        // URL sourced manifest a path to host environment credentials,
-        // which is the exposure `bundled-dispatchers` gates. A manifest
-        // that declares no annotators never reaches a dispatcher, so it
-        // keeps working without the feature.
         let annotations = match annotations {
             Some(annotations) => annotations,
-            #[cfg(feature = "bundled-dispatchers")]
-            None => agent_control_spec::dispatchers::default_annotator_dispatcher(),
-            #[cfg(not(feature = "bundled-dispatchers"))]
-            None if manifest.annotators.is_empty() => Arc::new(NoAnnotatorDispatcher),
-            #[cfg(not(feature = "bundled-dispatchers"))]
-            None => {
-                return Err(RuntimeError::PolicyInvocationFailed(format!(
-                    "manifest declares {} annotator(s) but no annotator dispatcher was \
-                     supplied and the bundled dispatchers are not enabled; register one \
-                     explicitly, or build with the `bundled-dispatchers` feature, which \
-                     reads host environment credentials",
-                    manifest.annotators.len()
-                )))
-            }
+            None => default_host_annotator_dispatcher_with_limits(&manifest, limits)?,
         };
         let policy = match policy {
             Some(policy) => policy,
-            None => default_host_policy_dispatcher(&manifest)?,
+            None => default_host_policy_dispatcher_with_limits(&manifest, limits)?,
         };
-        // `Limits` carries the engine resource budget (snapshot size,
-        // policy input size, annotators per point), so it must reach the
-        // runtime rather than be dropped. It does not reach the bundled
-        // dispatchers, whose URL fetch budget stays at their own
-        // defaults; tracked in docs/acs-retarget.md.
         let runtime = Runtime::with_limits(
             manifest.clone(),
             Arc::clone(&annotations),
             Arc::clone(&policy),
             limits,
         )?;
-        let mut control = Self::new(runtime);
-        control.parts = Some(RuntimeParts {
-            annotations,
-            limits,
-        });
-        Ok(control)
+        Ok(Self {
+            runtime,
+            approval_resolver: None,
+            parts: RuntimeParts {
+                annotations,
+                limits,
+            },
+        })
     }
 
     pub fn from_manifest_chain(manifests: &[&str]) -> Result<Self, RuntimeError> {
@@ -523,28 +514,44 @@ impl AgentControl {
 
     /// Install a telemetry sink so every evaluation emits a redaction-safe
     /// `TelemetryEvent` to it. The core runtime owns the emission, so installing
-    /// a sink built through any constructor is enough. Combine with the built-in
-    /// `InMemoryTelemetrySink`, `StdoutJsonTelemetrySink`, or `MultiSink`, or the
-    /// `OtelTelemetrySink` from the `agent_control_specification_otel` crate
-    /// (added as a dependency) for OpenTelemetry metrics.
-    /// Requires an `AgentControl` built from a manifest. `agent_control_spec`
-    /// takes the sink at `Runtime` construction and exposes no setter or
-    /// annotator/limit accessors, so a control built through
-    /// [`AgentControl::new`] keeps the sink the runtime was constructed with.
-    /// Tracked in docs/acs-retarget.md.
-    pub fn with_telemetry(mut self, telemetry: Arc<dyn crate::TelemetrySink>) -> Self {
-        if let Some(parts) = self.parts.clone() {
-            if let Ok(runtime) = Runtime::with_telemetry_perf_and_limits(
-                self.runtime.manifest().clone(),
-                parts.annotations,
-                Arc::clone(self.runtime.policy_dispatcher()),
-                telemetry,
-                self.runtime.perf_telemetry(),
-                parts.limits,
-            ) {
-                self.runtime = runtime;
-            }
-        }
+    /// a sink on a control built through any constructor is enough. Combine
+    /// with the built-in `InMemoryTelemetrySink`, `StdoutJsonTelemetrySink`, or
+    /// `MultiSink`, or the `OtelTelemetrySink` from the
+    /// `agent_control_specification_otel` crate (added as a dependency) for
+    /// OpenTelemetry metrics.
+    ///
+    /// `agent_control_spec` takes the sink at `Runtime` construction and
+    /// exposes no setter, so this rebuilds the runtime from the retained
+    /// manifest, dispatchers, limits and perf level. A later call replaces
+    /// the sink installed by an earlier one. The approval resolver is kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns the upstream error if the rebuild fails. The manifest and
+    /// dispatchers already built once, so this is reachable only through a
+    /// failure inside the upstream constructor itself; it is surfaced rather
+    /// than swallowed so a control never runs with a sink it did not install.
+    pub fn with_telemetry(
+        mut self,
+        telemetry: Arc<dyn crate::TelemetrySink>,
+    ) -> Result<Self, RuntimeError> {
+        self.runtime = Runtime::with_telemetry_perf_and_limits(
+            self.runtime.manifest().clone(),
+            Arc::clone(&self.parts.annotations),
+            Arc::clone(self.runtime.policy_dispatcher()),
+            telemetry,
+            self.runtime.perf_telemetry(),
+            self.parts.limits,
+        )?;
+        Ok(self)
+    }
+
+    /// Set the perf telemetry level (`Off`, `External`, `Full`) that governs
+    /// the `annotator_dispatch`, `policy_evaluation` and `evaluation_timing`
+    /// events. The FFI, Python and Node hosts expose the same knob; the
+    /// level survives a later [`with_telemetry`](Self::with_telemetry).
+    pub fn with_perf_telemetry_level(mut self, level: crate::PerfTelemetry) -> Self {
+        self.runtime = self.runtime.with_perf_telemetry_level(level);
         self
     }
 
@@ -559,12 +566,7 @@ impl AgentControl {
         mode: EnforcementMode,
     ) -> HostEvaluation {
         let engine = self.runtime.evaluate_point(intervention_point, snapshot);
-        let limits = self
-            .parts
-            .as_ref()
-            .map(|parts| parts.limits)
-            .unwrap_or_default();
-        HostEvaluation::from_engine_with_limits(intervention_point, engine, mode, limits)
+        HostEvaluation::from_engine_with_limits(intervention_point, engine, mode, self.parts.limits)
             .unwrap_or_else(|(error, detail)| HostEvaluation {
                 verdict: agent_hooks::Verdict::host_error(error, Some(detail)),
                 policy_input: None,

@@ -5,6 +5,86 @@ entries appear first.
 
 ---
 
+## `AgentControl::new(runtime)` is removed; `with_telemetry` returns `Result`
+
+**Date:** 2026-10-23 (agent_control_specification 0.4.0-beta.1, #3941)
+
+The Rust SDK no longer offers `AgentControl::new(runtime)`. A control is built
+from a manifest through `from_path`, `from_manifest`, `from_manifest_chain` and
+their `_with_dispatchers` and `_and_limits` forms, all of which reject
+`system_prompt_file` and keep the annotator dispatcher and `Limits` the runtime
+was built with. `AgentControl::with_telemetry` now returns
+`Result<AgentControl, RuntimeError>` instead of `AgentControl`. The new builder
+`AgentControl::with_perf_telemetry_level(level)` sets the perf telemetry level
+(`Off`, `External`, `Full`), the knob the FFI, Python and Node hosts already had.
+
+`agent_control_spec::Runtime` exposes no accessor for the annotator dispatcher
+or limits it was built with, so a control wrapping a caller-built runtime could
+not keep them. Three paths then failed open. A transform was revalidated
+against `Limits::default()` rather than the caller's limits, so a tightened
+`max_snapshot_bytes` did not apply to the transformed snapshot and the guarded
+body ran. `with_telemetry` could not rebuild the runtime and kept the old sink
+without saying so, so the installed sink received no events. The
+`system_prompt_file` rejection in the manifest constructors was bypassed.
+Removing the constructor closes all three for every control. The retargeted
+0.4.0-beta.0 crate was not published, so no deprecation window is kept.
+
+**How to update:**
+
+```rust
+// before
+let control = AgentControl::new(Runtime::new(manifest, annotator, policy)?);
+// after
+let control =
+    AgentControl::from_manifest_with_dispatchers(manifest, Some(annotator), Some(policy))?;
+
+// before
+let control = AgentControl::new(Runtime::with_limits(manifest, annotator, policy, limits)?);
+// after
+let control = AgentControl::from_manifest_with_dispatchers_and_limits(
+    manifest, Some(annotator), Some(policy), limits,
+)?;
+
+// before
+let control = control.with_telemetry(sink);
+// after
+let control = control.with_telemetry(sink)?;
+```
+
+The error from `with_telemetry` is reachable only if the upstream rebuild fails
+on a manifest that already built once; it is surfaced rather than swallowed. The
+Rust SDK crate moves to 0.4.0-beta.1 together with the integration crates
+(`_rig`, `_otel`, `_mcp`, `_openai`, `_annotators`) and the
+`agent-governance-rust` path dependency requirement.
+
+---
+
+## `acs_builder_set_url_fetch_limits` returns 0 on success; `bundle_url` and `system_prompt_url` are accepted again
+
+**Date:** 2026-10-08 (agent-control-spec 0.4.0-alpha.4, #4224)
+
+The C ABI setter `acs_builder_set_url_fetch_limits` used to return `-1` with an
+"unsupported" error because the pinned engine could not pass download limits to
+its bundled dispatchers. Alpha.4 supports them, so the setter now stores the
+limits and returns `0`. Callers (including the .NET and Node bindings) that
+treated `-1` from this call as "feature unavailable" and skipped limit handling
+now get success and must apply the limits they pass.
+
+In the same release the manifest fields `bundle_url` and `system_prompt_url`,
+rejected by AGT since the engine retarget, are accepted on a pinned manifest
+chain and fetched by the bundled dispatchers at dispatch time. `system_prompt_file`
+remains rejected. `REMOVED_MANIFEST_FIELDS` is deprecated in favour of
+`UNSUPPORTED_MANIFEST_FIELDS`, which lists only `system_prompt_file`.
+
+**How to update:** treat a `0` return from `acs_builder_set_url_fetch_limits` as
+success and keep passing explicit limits; `-1` now means only a null builder or
+an out-of-range value. Review any policy that relied on URL fields being rejected:
+they are honoured when the chain is pinned, and dispatcher-time downloads follow
+the host redirect budget (see `policy-engine/docs/acs-retarget.md`). Replace
+uses of `REMOVED_MANIFEST_FIELDS` with `UNSUPPORTED_MANIFEST_FIELDS`.
+
+---
+
 ## URL sourced manifests are rejected if they declare a local filesystem path field
 
 **Date:** TBD
@@ -23,6 +103,68 @@ cedar `policy_set`. The Python, Node, and C ABI bindings have no in-memory Rego
 bundle API, so a URL sourced rego policy has no legal form from those hosts yet; load
 such a manifest from disk instead. These fields remain valid for a file-based
 manifest.
+
+---
+
+## Python `HostSession` and the AGT adapter runtime send the snapshot contract's keys
+
+**Date:** TBD
+
+**Affected**
+
+- Python hosts evaluating `pre_model_call`, `post_model_call` or `output`
+  through `HostSession`, and every `agent_os` framework adapter, which
+  reaches the same points through `NativeAdapterRuntime`
+- Manifests whose policy targets were written against the keys those seams
+  used to send, including every manifest `agt migrate v4-to-v5` produced
+  before this change
+- Rego or Cedar that reads those keys in its body rather than through
+  `policy_target`, and the stock `data.agt.ifc`, `ifc.cedar` and
+  `patterns.cedar` output rules
+
+**What changed**
+
+`HostSession.pre_model_call` sent the request spread over top-level `model`,
+`messages` and `tools`, `post_model_call` sent `response`, and `output` sent
+`response.content`; the `agent_os` adapter runtime did the same. The snapshot
+contract, the wire schema and the framework adapters in every SDK use
+`model_request`, `model_response` and `output`, so a manifest written from the
+contract failed closed with `runtime_error:path_missing` when driven through
+either seam. Both now send the contract keys: the request under
+`model_request` (the adapter runtime nests its `model`, `messages` and `tools`
+there; `HostSession` forwards the caller's request unchanged), the response
+under `model_response`, and the final content under `output`. IFC result
+labels at `output` move from `response.ifc.result_labels` to the top-level
+`ifc.result_labels`, since `output` is the bare content. `agt migrate` emits
+the new targets, the stock libraries read the new paths, and
+`AGT-SNAPSHOT-1.0.md` §2.3, §2.4 and §2.7 document them.
+
+**How to update**
+
+Rewrite policy targets, in hand-written manifests and in anything `agt
+migrate` produced earlier (or re-run the migration, which binds
+`pre_model_call` to `$snap.model_request` and scans every prompt key but
+`model` and `tools`):
+
+| Before | After |
+|---|---|
+| `$snap.messages` at `pre_model_call` | `$snap.model_request.messages` (or `$snap.model_request` to cover `system` and `contents`) |
+| `$snap.model`, `$snap.tools` at `pre_model_call` | `$snap.model_request.model`, `$snap.model_request.tools` |
+| `$snap.response` at `post_model_call` | `$snap.model_response` |
+| `$snap.response.content` at `output` | `$snap.output` |
+
+Rego that reads the snapshot directly needs the same rename:
+`input.snapshot.response.content` → `input.snapshot.output`,
+`input.snapshot.response` → `input.snapshot.model_response`,
+`input.snapshot.messages` → `input.snapshot.model_request.messages`, and
+`input.snapshot.response.ifc.result_labels` → `input.snapshot.ifc.result_labels`
+(the `data.agt.ifc` `result_labels` helper already follows). Cedar reads
+`context.output` and `context.ifc.result_labels` in place of
+`context.response.content` and `context.response.ifc.result_labels`. Check
+these reads before upgrading: a rule under `default verdict := {"decision":
+"allow"}` that reads an old path never fires, so it fails open rather than
+closed. Manifests already written against the adapters or the contract need
+no change.
 
 ---
 
@@ -441,9 +583,13 @@ Repoint the affected policy targets:
 | `$.tool_result` | `$.tool_result.value` |
 | `$.request` | `$.messages` (or `$.model`, `$.tools`) |
 
-A manifest left on `$.tool_result` still loads and still returns a verdict. It
-matches against an object rather than the result value, so a rule written for a
-string stops denying. Repoint it before upgrading.
+A manifest left on `$.tool_result` still loads and still returns a verdict, but
+its target is now the whole `{"value": ..., "error": ..., "duration_ms": ...}`
+object rather than the result value. Pattern rules generated by
+`agt migrate v4-to-v5` check every string inside that object, so they still
+match the result and still deny. A rule that only applies when the whole target
+is a single string no longer matches and stops denying. Repoint it before
+upgrading.
 
 ---
 

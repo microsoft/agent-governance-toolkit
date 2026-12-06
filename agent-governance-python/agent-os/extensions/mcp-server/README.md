@@ -1,8 +1,5 @@
 # AgentOS MCP Server
 
-> [!IMPORTANT]
-> **Public Preview** — This npm package is a public preview release. APIs may change before GA.
-
 > **Build safe AI agents with natural language and 0% policy violations**
 
 <a href="https://glama.ai/mcp/servers/@microsoft/agentos-mcp-server">
@@ -491,6 +488,11 @@ npm start -- --stdio
 # Run in HTTP mode (for development)
 npm start -- --http --port 3000
 ```
+
+Build, watch, and typecheck invoke `node node_modules/@typescript/native/bin/tsc`
+directly, avoiding npm's ambiguous `tsc` bin-link order. ESLint uses the
+TypeScript 6 API compatibility alias until tooling supports TypeScript 7's new
+API. Run `npm run typecheck` and `npm run lint` after changes.
 
 ### Project Structure
 
