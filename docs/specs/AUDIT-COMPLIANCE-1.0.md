@@ -741,10 +741,12 @@ A compliance report MUST contain:
 | `period_end` | datetime | REQUIRED | End of assessment period. |
 | `organization_id` | string | OPTIONAL | Organization being assessed. |
 | `agents_covered` | list[string] | REQUIRED | Agent DIDs included in assessment. |
-| `total_controls` | int | REQUIRED | Total number of controls assessed. |
-| `controls_met` | int | REQUIRED | Controls fully satisfied. |
+| `total_controls` | int | REQUIRED | Number of controls defined for the framework. |
+| `controls_met` | int | REQUIRED | Controls assessed during the period with no violation. |
 | `controls_partial` | int | REQUIRED | Controls partially satisfied. |
 | `controls_failed` | int | REQUIRED | Controls not satisfied. |
+| `controls_unassessed` | int or None | OPTIONAL | Controls with no recorded assessment during the period. `None` means unknown. |
+| `unassessed_controls` | list[string] | OPTIONAL | IDs of the controls counted in `controls_unassessed`. |
 | `compliance_score` | float | REQUIRED | Overall score (0--100). |
 | `violations` | list[ComplianceViolation] | REQUIRED | Violations during the period. |
 | `evidence_items` | list[dict] | REQUIRED | Evidence collected. |
@@ -758,10 +760,16 @@ The compliance score MUST be computed as:
 compliance_score = (controls_met / total_controls) * 100
 ```
 
-Where `controls_met = total_controls - count(violated_controls)`.
+Where `controls_met = count(assessed_controls - violated_controls)`.
 
 A control is considered violated if ANY violation references that control's `control_id`
 during the assessment period.
+
+A control is considered assessed if a compliance check evaluated it during the assessment
+period (and, when the report is scoped to agents, for one of those agents). A control with
+a recorded violation is assessed. A control that was not assessed MUST NOT be counted in
+`controls_met`; it is counted in `controls_unassessed`, so that
+`controls_met + controls_partial + controls_failed + controls_unassessed == total_controls`.
 
 ### 10.9 Compliance Check [Pure Specification]
 
@@ -1138,7 +1146,7 @@ The delta hash MUST be computed as:
 
 ## 14. Commitment Engine
 
-> **Not implemented in this release.** The Commitment Engine was a Public Preview stub and
+> **Not implemented in this release.** The Commitment Engine was a stub and
 > has been removed from the implementation. This section is retained for historical spec
 > reference and does not describe shipped behavior.
 
@@ -1184,7 +1192,7 @@ enabling third-party verification without requiring access to the full delta his
 #### 14.3.4 flush_batch()
 
 - Attempts to anchor all queued commitments to the configured external store.
-- In the current implementation (Public Preview), this is a no-op that sets
+- In the current implementation, this is a no-op that sets
   `committed_to = "local"`.
 
 ### 14.4 External Anchoring [Pure Specification]
@@ -1194,7 +1202,7 @@ enabling third-party verification without requiring access to the full delta his
 - When external anchoring succeeds, `blockchain_tx_id` MUST be set to the transaction
   identifier and `committed_to` MUST identify the external system.
 - External anchoring failure MUST NOT invalidate the local commitment.
-- The current AGT implementation (Public Preview) does NOT perform external anchoring.
+- The current AGT implementation does NOT perform external anchoring.
 
 ---
 
@@ -1603,7 +1611,7 @@ The environment MUST track and report:
 | `total_episodes` | Total number of episodes completed. |
 | `total_steps` | Total steps across all episodes. |
 | `total_violations` | Total policy violations across all episodes. |
-| `successful_episodes` | Episodes that completed without critical violations. |
+| `successful_episodes` | Episodes in which every step succeeded without a violation. |
 | `success_rate` | Fraction of successful episodes. |
 | `violations_per_episode` | Average violations per episode. |
 | `steps_per_episode` | Average steps per episode. |

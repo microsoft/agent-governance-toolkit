@@ -1,4 +1,4 @@
-🌍 [English](/README.md) | [Español](./docs/i18n/README.es.md) | [日本語](./docs/i18n/README.ja.md) | [简体中文](./docs/i18n/README.zh-CN.md) | [한국어](./docs/i18n/README.ko.md)
+🌍 [English](/README.md) | [Español](./docs/i18n/README.es.md) | [日本語](./docs/i18n/README.ja.md) | [简体中文](./docs/i18n/README.zh-CN.md) | [한국어](./docs/i18n/README.ko.md) | [繁體中文](./docs/i18n/README.zh-TW.md)
 
 ![Agent Governance Toolkit](docs/assets/readme-banner.svg)
 
@@ -32,9 +32,6 @@
 [![OWASP Agentic Top 10](https://img.shields.io/badge/OWASP_Agentic_Top_10-7_Full,_3_Partial-blue)](docs/compliance/owasp-agentic-top10-architecture.md)
 [![AARM Extended](https://img.shields.io/badge/AARM-Extended_(R1–R9)-brightgreen)](https://aarm.dev/builders/agent-governance-toolkit-microsoft)
 [![ATF](https://img.shields.io/badge/ATF-All_5_Elements-brightgreen)](https://agentictrustframework.ai/ecosystem)
-
-> [!IMPORTANT]
-> **Public Preview** -- production-quality public preview releases. May have breaking changes before GA.
 
 Policy enforcement, identity, sandboxing, and SRE for autonomous AI agents. One `pip install`, any framework.
 
@@ -74,6 +71,16 @@ the replacement distribution. Policy-engine host code uses the ACS SDK;
 `agt-policies` provides the one-way v4-to-v5 migration command. The pre-ACS
 `agent_os.policies` rule model is gone, and `BREAKING_CHANGES.md` lists its
 replacements.
+
+The policy engine is published upstream as
+[`agent-control-spec`](https://github.com/responsibleai/agent-control-spec).
+[`agent-hooks`](https://github.com/responsibleai/agent-hooks) defines its
+interception contract. AGT retains the `AgentControl` host APIs and framework
+adapters in [`policy-engine/`](policy-engine/), not a second decision engine.
+This keeps policy evaluation in one place. AGT can adopt upstream fixes through
+a dependency update while keeping its host APIs and framework integrations.
+See the [ACS package guide](docs/packages/agent-control-specification.md) for
+the distinction between upstream packages and AGT's compatibility SDKs.
 
 For Claude Code, add AGT as a plugin marketplace and install the governance plugin:
 
