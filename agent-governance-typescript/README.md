@@ -4,9 +4,6 @@
 [![CI](https://github.com/microsoft/agent-governance-toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/microsoft/agent-governance-toolkit/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](../LICENSE)
 
-> [!IMPORTANT]
-> **Public Preview** — This npm package is a public preview release. APIs may change before GA.
-
 TypeScript SDK for [AgentMesh](../README.md) — a governance-first framework for multi-agent systems.
 
 Provides agent identity (Ed25519 DIDs), trust scoring, policy evaluation, hash-chain audit logging, and a unified `AgentMeshClient`.
@@ -406,8 +403,14 @@ Only the two annotations merged into the WebMCP spec today (`readOnlyHint`, `unt
 
 ## Development
 
+The build and test typecheck invoke `node node_modules/@typescript/native/bin/tsc`
+directly, so npm cannot select the TypeScript 6 compatibility binary by bin-link
+order. ESLint uses the official TypeScript 6 API compatibility alias because
+TypeScript 7.0 does not provide the TypeScript 6 compiler API; Jest transforms
+tests with SWC rather than `ts-jest`.
+
 ```bash
-npm install
+npm ci --legacy-peer-deps
 npm run build    # Compile TypeScript
 npm test         # Run Jest tests
 npm run lint     # Lint with ESLint
