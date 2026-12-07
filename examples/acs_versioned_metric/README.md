@@ -25,7 +25,7 @@ Use Python 3.11 or later and a Rust toolchain to build the SDK. From the reposit
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install maturin==1.8.7 pytest pyyaml
+python -m pip install maturin==1.8.7 pytest
 python -m pip install --no-build-isolation ./policy-engine/sdk/python
 python -m examples.acs_versioned_metric.versioned_metric
 python -m pytest -q examples/acs_versioned_metric
@@ -33,6 +33,4 @@ python -m pytest -q examples/acs_versioned_metric
 
 The script prints the five outcomes above. It removes its temporary database on exit. Deactivate the virtual environment when finished. The example runs offline after dependencies are installed.
 
-## Prior work
-
-The host follows the [email-tool example](../acs-email-tool/README.md). The revision-adoption fixture draws on OnToGraPh's previous synthetic replay, described in NVIDIA Auto Ontology issue 916.
+The directory uses underscores because it is a Python package. This lets the module and its relative imports work with `python -m` and with pytest in both its default and importlib modes.
