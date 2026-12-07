@@ -19,7 +19,7 @@ from agent_control_plane import (
     HibernationFormat,
     AgentState,
 )
-from agent_control_plane.agent_kernel import ActionType
+from agent_control_plane.agent_kernel import ActionType, PermissionLevel
 from agent_control_plane.agent_hibernation import AgentState as HibernationAgentState
 
 
@@ -320,6 +320,35 @@ class TestControlPlaneHibernation:
         assert cp.is_agent_hibernated(agent1.agent_id)
         assert cp.is_agent_hibernated(agent2.agent_id)
     
+    def test_wake_reregisters_session_with_restored_permissions(self):
+        """After hibernate_idle_agents removes the session, wake puts it back"""
+        config = HibernationConfig(
+            storage_path=tempfile.mkdtemp(),
+            idle_timeout_seconds=1
+        )
+        cp = AgentControlPlane(
+            enable_hibernation=True,
+            hibernation_config=config
+        )
+        agent = cp.create_agent(
+            "test-agent",
+            permissions={ActionType.FILE_READ: PermissionLevel.READ_WRITE},
+        )
+        cp.record_agent_activity(agent.agent_id)
+        time.sleep(1.2)
+
+        hibernated = cp.hibernate_idle_agents()
+        assert hibernated == [agent.agent_id]
+        assert agent.session_id not in cp.kernel.active_sessions
+
+        cp.wake_agent(agent.agent_id)
+
+        restored = cp.kernel.active_sessions[agent.session_id]
+        assert restored.agent_id == agent.agent_id
+        assert restored.created_at == agent.created_at
+        assert restored.permissions == {ActionType.FILE_READ: PermissionLevel.READ_WRITE}
+        assert cp.kernel.active_sessions[agent.session_id] is restored
+
     def test_time_travel_snapshot_uses_enum_value_keys(self):
         """The time-travel state snapshot writes the same key form as hibernation"""
         from agent_control_plane import TimeTravelConfig
