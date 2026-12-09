@@ -1,3 +1,4 @@
+# Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Focused contracts using the actual native AGT engine; no external effects."""
 
 import asyncio

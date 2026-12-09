@@ -1,3 +1,4 @@
+# Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Real combined execution and shutdown regression, explicitly enabled by the operator."""
 
 import os

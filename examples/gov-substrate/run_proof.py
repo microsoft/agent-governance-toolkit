@@ -1,6 +1,7 @@
+# Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Build and verify the real AGT/Substrate deployment without model or cloud calls."""
 
-# cspell:ignore agtgov ungranted dockerconfig
+# cspell:ignore agtgov ungranted dockerconfig fetchone
 
 import argparse
 import concurrent.futures

@@ -1,3 +1,4 @@
+# Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Separate substrate service and restricted, authenticated operator stop bridge."""
 
 # cspell:ignore ungranted

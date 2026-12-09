@@ -1,4 +1,7 @@
+# Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Untrusted worker. Only its AGT tool socket is available."""
+
+# cspell:ignore settimeout getresponse
 
 import hashlib
 import http.client

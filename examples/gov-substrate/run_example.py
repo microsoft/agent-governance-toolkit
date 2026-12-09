@@ -1,3 +1,4 @@
+# Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Minimal real allow/deny/grant/shutdown demonstration using only local services."""
 
 import argparse

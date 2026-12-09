@@ -1,3 +1,4 @@
+# Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Independent SMTP and HTTP receiver that records real delivered requests."""
 
 # cspell:ignore aiosmtpd

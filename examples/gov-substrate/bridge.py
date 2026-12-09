@@ -1,3 +1,4 @@
+# Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """AGT authorization followed by independently enforced substrate execution."""
 
 # cspell:ignore ungranted

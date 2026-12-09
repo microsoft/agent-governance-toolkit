@@ -1,6 +1,7 @@
+# Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Local role-separated JSON transport for the integration example."""
 
-# cspell:ignore PEERCRED
+# cspell:ignore PEERCRED getsockopt
 
 import json
 import socket

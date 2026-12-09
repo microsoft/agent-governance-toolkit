@@ -1,3 +1,4 @@
+# Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Trusted AGT controller. Worker and operator applications use different sockets."""
 
 import json

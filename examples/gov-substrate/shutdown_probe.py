@@ -1,3 +1,4 @@
+# Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Exercise the actual callback against a real operator endpoint with a bad credential."""
 
 import json
