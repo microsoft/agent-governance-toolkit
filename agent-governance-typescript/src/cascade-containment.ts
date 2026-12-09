@@ -123,7 +123,23 @@ export class CascadeContainmentManager {
         );
       }
 
+      // The new link also lengthens the chains of every agent that already
+      // depends on fromAgent, so check each of them against its own tier.
       from.dependencies.push(toAgent);
+      const upstream = new Set<string>();
+      this.collectDependents(fromAgent, upstream);
+      upstream.delete(fromAgent);
+      for (const agentId of upstream) {
+        const agentPolicy = this.getPolicyForAgent(agentId);
+        const agentDepth = this.getDepthTo(agentId);
+        if (agentDepth > agentPolicy.maxDependencyDepth) {
+          from.dependencies.pop();
+          throw new Error(
+            `Dependency depth ${agentDepth} for agent "${agentId}" exceeds max ` +
+              `(${agentPolicy.maxDependencyDepth}) for tier ${this.nodes.get(agentId)!.trustTier}`,
+          );
+        }
+      }
       to.dependents.push(fromAgent);
 
       const linkKey = this.linkKey(fromAgent, toAgent);
@@ -379,17 +395,20 @@ export class CascadeContainmentManager {
     return count;
   }
 
-  private getDepthTo(agentId: string, visited = new Set<string>()): number {
-    if (visited.has(agentId)) return 0;
-    visited.add(agentId);
+  private getDepthTo(agentId: string, path = new Set<string>()): number {
+    // `path` holds only the agents on the current chain, so a cycle stops
+    // the walk, but a dependency shared by two branches is measured on both.
+    if (path.has(agentId)) return 0;
 
     const node = this.nodes.get(agentId);
     if (!node || node.dependencies.length === 0) return 0;
 
+    path.add(agentId);
     let maxDepth = 0;
     for (const dep of node.dependencies) {
-      maxDepth = Math.max(maxDepth, 1 + this.getDepthTo(dep, visited));
+      maxDepth = Math.max(maxDepth, 1 + this.getDepthTo(dep, path));
     }
+    path.delete(agentId);
     return maxDepth;
   }
 

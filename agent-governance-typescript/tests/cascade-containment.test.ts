@@ -76,6 +76,28 @@ describe('CascadeContainmentManager', () => {
       // a -> b (depth via b is 2+1=3 > 2)
       expect(() => manager.addDependency('a', 'b')).toThrow(/depth/);
     });
+
+    it('enforces max dependency depth for agents that already depend on the new link', () => {
+      // Same chain as above, built top-down: the last link makes a's depth 3.
+      manager.registerAgent('a', 'Untrusted');
+      manager.addDependency('a', 'b');
+      manager.addDependency('b', 'c');
+      expect(() => manager.addDependency('c', 'd')).toThrow(/depth 3 .*"a"/);
+      const nodeC = manager.getGraph().find((n) => n.agentId === 'c')!;
+      expect(nodeC.dependencies).toEqual([]);
+      expect(manager.getBreakerState('c', 'd')).toBeUndefined();
+    });
+
+    it('measures the longest path when two branches share a dependency', () => {
+      // Provisional maxDependencyDepth is 3.
+      manager.addDependency('x', 'd');
+      manager.addDependency('d', 'e');
+      manager.addDependency('b', 'd');
+      manager.addDependency('r', 'b'); // r -> b -> d -> e: depth 3
+      manager.addDependency('r', 'c');
+      // r -> c -> x -> d -> e would be depth 4 for r.
+      expect(() => manager.addDependency('c', 'x')).toThrow(/depth 4 .*"r"/);
+    });
   });
 
   describe('canCall() / recordSuccess() / recordFailure()', () => {
