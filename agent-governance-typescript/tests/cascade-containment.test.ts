@@ -98,6 +98,28 @@ describe('CascadeContainmentManager', () => {
       // r -> c -> x -> d -> e would be depth 4 for r.
       expect(() => manager.addDependency('c', 'x')).toThrow(/depth 4 .*"r"/);
     });
+
+    it('checks depth in linear time on a wide diamond-shaped graph', () => {
+      // 26 layers of 2 agents, each depending on both agents of the next
+      // layer: 2^25 distinct paths from the top, but only 52 agents.
+      const wide = new CascadeContainmentManager({
+        tierPolicies: { Provisional: { maxDependencyDepth: 100 } },
+      });
+      const layers = 26;
+      const id = (layer: number, i: number) => `n${layer}-${i}`;
+      const link = (layer: number) => {
+        for (const i of [0, 1]) {
+          for (const j of [0, 1]) wide.addDependency(id(layer, i), id(layer + 1, j));
+        }
+      };
+      const start = Date.now();
+      // Bottom-up exercises the depth of toAgent; adding the last layer at
+      // the end exercises the check of every agent upstream of fromAgent.
+      for (let layer = layers - 3; layer >= 0; layer--) link(layer);
+      link(layers - 2);
+      expect(Date.now() - start).toBeLessThan(2000);
+      expect(() => wide.addDependency(id(layers - 1, 0), 'extra')).not.toThrow();
+    });
   });
 
   describe('canCall() / recordSuccess() / recordFailure()', () => {
