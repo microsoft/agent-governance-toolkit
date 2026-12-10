@@ -16,7 +16,7 @@ remain for compatibility with existing callers, not as additional engine
 verdicts. See the [policy engine overview](../../README.md) and the
 [agent-hooks contract](https://github.com/responsibleai/agent-hooks).
 
-It intentionally owns Python async orchestration and host/framework integration while the native core owns deterministic intervention point evaluation. `AgentControl.from_path("manifest.yaml")` builds a control backed by the bundled Rust core through the `_native` extension. The release pipeline produces CPython 3.11+ ABI3 wheels for Linux x86_64 and ARM64 with glibc 2.28 or newer, macOS Intel and Apple Silicon, and Windows x86_64. Installing one of those wheels does not require Rust. On other platforms pip falls back to the source distribution and builds the extension locally with maturin and Rust. The default OPA policy dispatcher is wired automatically. Pass `policy_dispatcher=` to use host-specific policy logic. Manifests declaring annotators also require a host `annotator_dispatcher=` unless the extension was built with `bundled-dispatchers`.
+It intentionally owns Python async orchestration and host/framework integration while the native core owns deterministic intervention point evaluation. `AgentControl.from_path("manifest.yaml")` builds a control backed by the bundled Rust core through the `_native` extension. The release pipeline produces CPython 3.11+ ABI3 wheels for Linux x86_64 and ARM64 with glibc 2.28 or newer, macOS Intel and Apple Silicon, and Windows x86_64. Installing one of those wheels does not require Rust. On other platforms pip falls back to the source distribution and builds the extension locally with maturin and Rust. The default policy dispatcher is wired automatically and runs Cedar policies in process while still sending Rego to OPA. Pass `policy_dispatcher=` to use host-specific policy logic. Manifests declaring annotators also require a host `annotator_dispatcher=` unless the extension was built with `bundled-dispatchers`.
 
 ## Annotator dispatchers
 
@@ -41,7 +41,7 @@ Runnable pieces today:
 - `parse_manifest()`, `validate_manifest()`, and `validate_manifest_overlay()` backed by the Rust runtime parser
 - `AgentControl.evaluate_intervention_point()` delegating to an abstract runtime client
 - `AgentControl.run()` enforcing `input` and `output`
-- `AgentControl.protect_tool()` / `run_tool()` enforcing `pre_tool_call` and `post_tool_call`
+- `AgentControl.protect_tool()` / `run_tool()` enforcing `pre_tool_call` and `post_tool_call`. The manifest must bind both points, including for the MCP, LangChain, Semantic Kernel and Foundry adapters, which call `run_tool`. An unbound point denies with `runtime_error:intervention_point_unknown`; when `post_tool_call` is not bound, enforce mode raises that `AgentControlBlocked` before the tool runs, so the side effect does not happen.
 - stateless adapter helpers:
   - `guard_run()` for generic agent/run callables
   - `run_model_call()` / `guard_model_call()` for `pre_model_call` and `post_model_call`
