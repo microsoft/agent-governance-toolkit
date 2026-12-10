@@ -923,3 +923,47 @@ class TestColorsEdgeCases:
         from agent_os.cli import supports_color
         monkeypatch.setenv("CI", "true")
         assert supports_color() is False
+
+
+class TestCheckStagedNonAsciiNames:
+    """--staged must find staged files whose names are not ASCII."""
+
+    NAME = "設定.py"
+
+    def _stage(self, tmp_path, monkeypatch):
+        import shutil
+        import subprocess
+
+        if shutil.which("git") is None:
+            pytest.skip("git is not installed")
+        # git's defaults (core.quotepath=true), not the machine's config.
+        empty = tmp_path / "empty.gitconfig"
+        empty.write_text("")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        (tmp_path / self.NAME).write_text('password = "secret123"\n', encoding="utf-8")
+        subprocess.run(["git", "add", "--", self.NAME], cwd=tmp_path, check=True)
+        monkeypatch.chdir(tmp_path)
+
+    def test_cmd_check_staged_scans_non_ascii_name(self, tmp_path, monkeypatch, capsys):
+        from agent_os.cli import cmd_check
+
+        self._stage(tmp_path, monkeypatch)
+
+        class Args:
+            files = []
+            staged = True
+            ci = True
+            format = "json"
+
+        cmd_check(Args())
+        data = json.loads(capsys.readouterr().out)
+        assert data["summary"]["total"] > 0
+
+    def test_check_staged_files_returns_non_ascii_name(self, tmp_path, monkeypatch):
+        from agent_os.cli.policy_checker import PolicyChecker
+
+        self._stage(tmp_path, monkeypatch)
+
+        assert list(PolicyChecker().check_staged_files()) == [self.NAME]

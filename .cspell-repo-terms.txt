@@ -153,6 +153,7 @@ FFDH
 FIPS
 FLUSHALL
 FLUSHDB
+FROBNICATE
 Fatalf
 Fernet
 Fpkg
@@ -230,6 +231,7 @@ NIDA
 NIN
 NNNN
 NONPY
+NOSYSTEM
 Nanvix
 NemoClaw
 Nemotron
@@ -942,6 +944,7 @@ pyupgrade
 pyyaml
 qualname
 quickstarts
+quotepath
 randint
 readouterr
 readwrite
@@ -1359,3 +1362,6 @@ ndjson
 dataschema
 disp
 gitops
+polynomially
+subpattern
+unevaluable
