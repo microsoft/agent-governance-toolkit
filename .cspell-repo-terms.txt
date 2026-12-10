@@ -231,6 +231,7 @@ NIDA
 NIN
 NNNN
 NONPY
+NOSYSTEM
 Nanvix
 NemoClaw
 Nemotron
@@ -943,6 +944,7 @@ pyupgrade
 pyyaml
 qualname
 quickstarts
+quotepath
 randint
 readouterr
 readwrite
