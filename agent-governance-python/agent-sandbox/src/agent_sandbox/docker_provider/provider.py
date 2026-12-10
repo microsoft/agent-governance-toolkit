@@ -1176,11 +1176,17 @@ class DockerSandboxProvider(SandboxProvider):
         that cannot be confirmed before ``deadline``, kill the
         container: guest state is lost, but nothing is left running.
         """
-        if self._exec_running(exec_id, agent_id, deadline) is False:
+        # Split the budget so a hanging Docker call in one step cannot
+        # starve the next: the first inspect gets at most a quarter, the
+        # in-container kill and its confirmation run until three
+        # quarters, and the container kill keeps the rest.
+        started = time.monotonic()
+        inspect_deadline = min(deadline, started + _CLEANUP_BUDGET_SECONDS / 4)
+        if self._exec_running(exec_id, agent_id, inspect_deadline) is False:
             return
         exec_kill_deadline = min(
             deadline,
-            time.monotonic() + _CLEANUP_BUDGET_SECONDS / 2,
+            started + _CLEANUP_BUDGET_SECONDS * 3 / 4,
         )
         exit_code = self._run_exec_kill_script(
             container, marker, agent_id, exec_kill_deadline,

@@ -1569,6 +1569,33 @@ class TestTimeoutWatchdog:
         assert r.success is False
         assert 'stream reset' in r.stderr
         assert elapsed < 0.6 + 0.4, elapsed
+        # A hanging inspect must not use up the budget: the exec kill and
+        # then the container kill are still attempted.
+        assert any(self._is_exec_kill(call) for call in c.exec_run.call_args_list)
+        assert c.kill.called
+
+    def test_stream_error_kills_exec_when_inspect_hangs(self, docker_provider, monkeypatch):
+        """If Docker cannot say whether the failed exec is running, the
+        in-container kill still runs, and when it finds nothing left the
+        container is kept.
+        """
+        monkeypatch.setattr('agent_sandbox.docker_provider.provider._CLEANUP_BUDGET_SECONDS', 0.6)
+        h = docker_provider.create_session('a1')
+        c = docker_provider._containers[h.agent_id, h.session_id]
+        api = docker_provider._client.api
+        hang = threading.Event()
+        try:
+            api.exec_create.return_value = {'Id': 'exec-abc'}
+            api.exec_start.side_effect = RuntimeError('stream reset')
+            api.exec_inspect.side_effect = lambda exec_id: hang.wait(30)
+            c.exec_run.return_value = MagicMock(exit_code=3, output=b'')
+            r = docker_provider.run('a1', ['python', '-c', 'pass'], config=SandboxConfig(timeout_seconds=5), session_id=h.session_id)
+        finally:
+            hang.set()
+        assert r.success is False
+        assert 'stream reset' in r.stderr
+        assert [call for call in c.exec_run.call_args_list if self._is_exec_kill(call)]
+        assert not c.kill.called
 
     def test_falls_back_to_exec_run_only_when_no_exec_was_created(self, docker_provider):
         """Without an exec id nothing has started, so the high-level
