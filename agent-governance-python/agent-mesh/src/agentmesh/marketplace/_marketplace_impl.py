@@ -30,6 +30,12 @@ logger = logging.getLogger(__name__)
 MANIFEST_FILENAME = "agent-plugin.yaml"
 
 
+# Fields that ``agent_marketplace.PluginManifest`` signs and this schema does
+# not have. ``signable_bytes`` emits them as null so both packages sign the
+# same bytes for a manifest that sets none of them.
+_SIGNED_FIELDS_NOT_IN_SCHEMA = ("artifact_sha256", "artifact_url", "organization")
+
+
 class MarketplaceError(Exception):
     """Errors related to the plugin marketplace."""
 
@@ -86,8 +92,24 @@ class PluginManifest(BaseModel):
         return v
 
     def signable_bytes(self) -> bytes:
+        """Return the canonical JSON bytes used for signing.
+
+        Same form as ``agent_marketplace.PluginManifest.signable_bytes``:
+        sorted keys, no whitespace, ASCII escaping, ``allow_nan=False``.
+        ``organization``, ``artifact_url`` and ``artifact_sha256`` exist
+        only in the ``agent_marketplace`` schema and are signed here as
+        null, so the bytes match when the manifest leaves them unset.
+        """
         data = self.model_dump(exclude={"signature"})
-        return yaml.dump(data, sort_keys=True).encode()
+        for field in _SIGNED_FIELDS_NOT_IN_SCHEMA:
+            data.setdefault(field, None)
+        return json.dumps(
+            data,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")
 
 
 def load_manifest(path: Path) -> PluginManifest:
