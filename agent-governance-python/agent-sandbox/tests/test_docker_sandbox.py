@@ -1462,21 +1462,113 @@ class TestTimeoutWatchdog:
         c.kill.assert_called_once_with()
         assert r.killed is True
 
-    def test_stream_error_after_start_is_reported_not_rerun(self, docker_provider):
-        """An error from the exec stream after the exec was created must
-        surface as a failed result; the command is not run again.
+    @staticmethod
+    def _failing_stream(api, inspect_states):
+        """The exec stream fails after start; exec_inspect reports
+        *inspect_states* in turn (the last one repeats).
         """
+        api.exec_create.return_value = {'Id': 'exec-abc'}
+        api.exec_start.side_effect = RuntimeError('stream reset')
+        states = list(inspect_states)
+
+        def exec_inspect(exec_id):
+            state = states.pop(0) if len(states) > 1 else states[0]
+            return {'Running': state, 'ExitCode': None if state else 0}
+        api.exec_inspect.side_effect = exec_inspect
+
+    @pytest.mark.parametrize(
+        ('inspect_states', 'kill_exit', 'expect_kill_script', 'expect_container_kill'),
+        [
+            pytest.param([False], None, False, False, id='docker-reports-stopped'),
+            pytest.param([True, False], 0, True, False, id='killed-in-container'),
+            pytest.param([True], 3, True, False, id='nothing-left-to-kill'),
+            pytest.param([True], 127, True, True, id='kill-script-unavailable'),
+            pytest.param([True], 0, True, True, id='still-running-after-kill'),
+        ],
+    )
+    def test_stream_error_after_start_stops_exec_without_rerun(
+        self, docker_provider, monkeypatch, inspect_states, kill_exit,
+        expect_kill_script, expect_container_kill,
+    ):
+        """Docker may have started the command before the stream
+        failed. The exec is stopped (in the container if possible, else
+        by killing the container), the error is reported, and the
+        command is never started again.
+        """
+        monkeypatch.setattr('agent_sandbox.docker_provider.provider._CLEANUP_BUDGET_SECONDS', 0.4)
         h = docker_provider.create_session('a1')
         c = docker_provider._containers[h.agent_id, h.session_id]
         api = docker_provider._client.api
-        api.exec_create.return_value = {'Id': 'exec-abc'}
-        api.exec_start.side_effect = RuntimeError('stream reset')
-        r = docker_provider.run('a1', ['python', '-c', 'side_effect()'], config=SandboxConfig(timeout_seconds=5), session_id=h.session_id)
+        self._failing_stream(api, inspect_states)
+        command = ['python', '-c', 'side_effect()']
+        c.exec_run.return_value = MagicMock(exit_code=kill_exit, output=b'')
+        r = docker_provider.run('a1', command, config=SandboxConfig(timeout_seconds=5), session_id=h.session_id)
         assert r.success is False
         assert r.exit_code == -1
         assert 'stream reset' in r.stderr
         assert r.killed is False
-        c.exec_run.assert_not_called()
+        assert api.exec_create.call_count == 1
+        assert api.exec_start.call_count == 1
+        runs = [call.args[0] if call.args else call.kwargs.get('cmd') for call in c.exec_run.call_args_list]
+        assert command not in runs, 'failed command was executed again'
+        kill_calls = [call for call in c.exec_run.call_args_list if self._is_exec_kill(call)]
+        assert len(kill_calls) == (1 if expect_kill_script else 0)
+        if expect_kill_script:
+            marker = api.exec_create.call_args.kwargs['environment'][_EXEC_MARKER_ENV]
+            assert kill_calls[0].args[0][3] == f'{_EXEC_MARKER_ENV}={marker}'
+        assert c.kill.called is expect_container_kill
+
+    def test_timeout_cleanup_is_bounded_when_docker_hangs(self, docker_provider, monkeypatch):
+        """After a timeout, a Docker daemon that stops answering must
+        not hold run() past timeout_seconds plus the cleanup budget:
+        the kill script, the container kill and exec_inspect all hang
+        here.
+        """
+        import time as _time
+        monkeypatch.setattr('agent_sandbox.docker_provider.provider._CLEANUP_BUDGET_SECONDS', 0.6)
+        h = docker_provider.create_session('a1')
+        c = docker_provider._containers[h.agent_id, h.session_id]
+        api = docker_provider._client.api
+        hang = threading.Event()
+        try:
+            self._blocking_exec(api, hang)
+            api.exec_inspect.side_effect = lambda exec_id: hang.wait(30)
+            c.exec_run.side_effect = lambda *a, **k: hang.wait(30)
+            c.kill.side_effect = lambda *a, **k: hang.wait(30)
+            start = _time.monotonic()
+            r = docker_provider.run('a1', ['python', '-c', 'pass'], config=SandboxConfig(timeout_seconds=0.2), session_id=h.session_id)
+            elapsed = _time.monotonic() - start
+        finally:
+            hang.set()
+        assert r.killed is True
+        assert r.success is False
+        assert r.exit_code == -1
+        # The in-container kill gave up within its half of the budget,
+        # leaving time to try the container kill.
+        assert c.kill.called
+        assert elapsed < 0.2 + 0.6 + 0.4, elapsed
+
+    def test_stream_error_cleanup_is_bounded_when_docker_hangs(self, docker_provider, monkeypatch):
+        import time as _time
+        monkeypatch.setattr('agent_sandbox.docker_provider.provider._CLEANUP_BUDGET_SECONDS', 0.6)
+        h = docker_provider.create_session('a1')
+        c = docker_provider._containers[h.agent_id, h.session_id]
+        api = docker_provider._client.api
+        hang = threading.Event()
+        try:
+            api.exec_create.return_value = {'Id': 'exec-abc'}
+            api.exec_start.side_effect = RuntimeError('stream reset')
+            api.exec_inspect.side_effect = lambda exec_id: hang.wait(30)
+            c.exec_run.side_effect = lambda *a, **k: hang.wait(30)
+            c.kill.side_effect = lambda *a, **k: hang.wait(30)
+            start = _time.monotonic()
+            r = docker_provider.run('a1', ['python', '-c', 'pass'], config=SandboxConfig(timeout_seconds=5), session_id=h.session_id)
+            elapsed = _time.monotonic() - start
+        finally:
+            hang.set()
+        assert r.success is False
+        assert 'stream reset' in r.stderr
+        assert elapsed < 0.6 + 0.4, elapsed
 
     def test_falls_back_to_exec_run_only_when_no_exec_was_created(self, docker_provider):
         """Without an exec id nothing has started, so the high-level
