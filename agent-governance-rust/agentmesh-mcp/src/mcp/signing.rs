@@ -92,8 +92,12 @@ impl McpMessageSigner {
                 "message signing secret must not be empty",
             ));
         }
-        if timestamp_tolerance.is_zero() || nonce_ttl.is_zero() {
-            return Err(McpError::InvalidConfig("tolerances must be > 0"));
+        // verify() works in whole seconds; a sub-second nonce_ttl would
+        // truncate to 0, expire each nonce at once and accept replays.
+        if timestamp_tolerance.as_secs() == 0 || nonce_ttl.as_secs() == 0 {
+            return Err(McpError::InvalidConfig(
+                "timestamp tolerance and nonce ttl must be at least one second",
+            ));
         }
         Ok(Self {
             secret,
@@ -212,5 +216,23 @@ mod tests {
             signer.verify(&message),
             Err(McpError::ReplayDetected)
         ));
+    }
+    #[test]
+    fn rejects_sub_second_tolerances() {
+        // A 500ms nonce_ttl truncated to 0 and let a replayed message verify.
+        for (tolerance, ttl) in [
+            (Duration::from_secs(60), Duration::from_millis(500)),
+            (Duration::from_millis(500), Duration::from_secs(120)),
+        ] {
+            let result = McpMessageSigner::new(
+                b"message-secret".to_vec(),
+                Arc::new(FixedClock::new(SystemTime::UNIX_EPOCH)),
+                Arc::new(DeterministicNonceGenerator::from_values(vec!["n1".into()])),
+                Arc::new(InMemoryNonceStore::default()),
+                tolerance,
+                ttl,
+            );
+            assert!(matches!(result, Err(McpError::InvalidConfig(_))));
+        }
     }
 }
