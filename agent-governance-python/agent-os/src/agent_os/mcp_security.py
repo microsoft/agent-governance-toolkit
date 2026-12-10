@@ -6,7 +6,7 @@ Screens MCP tool definitions for adversarial manipulation where attackers
 embed hidden instructions in tool descriptions/metadata that are invisible
 to users but executed by LLMs.
 
-Public Preview protections:
+Protections:
     - **Tool poisoning detection**: Catches hidden instructions, invisible
       unicode, markdown/HTML comments, and encoded payloads in tool
       descriptions.
@@ -802,7 +802,7 @@ class MCPSecurityScanner:
     ) -> list[MCPThreat]:
         """Detect privilege escalation and code-execution wording in descriptions."""
         threats: list[MCPThreat] = []
-        for pattern in _PRIVILEGE_ESCALATION_PATTERNS:
+        for pattern in self._privilege_escalation_patterns:
             if pattern.search(description):
                 threats.append(
                     MCPThreat(
