@@ -1,0 +1,25 @@
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: acs-versioned-metric
+  version: "0.1.0"
+extends: []
+policies:
+  report_access:
+    type: custom
+    adapter: report_access
+intervention_points:
+  pre_tool_call:
+    policy_target: $.tool_call.args
+    policy_target_kind: tool_args
+    tool_name_from: $.tool_call.name
+    policy:
+      id: report_access
+  post_tool_call:
+    policy_target: $.tool_result
+    policy_target_kind: tool_result
+    tool_name_from: $.tool_call.name
+    policy:
+      id: report_access
+tools:
+  get_sales_total:
+    clearance: internal
