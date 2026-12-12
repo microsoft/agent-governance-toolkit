@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Durable SQLite approval store** (#4655): `approval_protocol.SQLiteApprovalStore` implements the ADR-0030 `ApprovalStore` protocol on a local SQLite file, using only the standard library.
+  - Pending requests, chain entries and resolutions survive a process restart (ADR-0030 section 5).
+  - `consume()` is a single conditional `UPDATE`, so an approval is consumed exactly once across threads and across processes that share the file (section 6).
+  - Datetimes and enums round-trip losslessly, so chain digests still verify after a reload.
+  - Chain entries are append-only, and a forked chain (two entries with the same predecessor) is rejected.
+  - A second resolution for the same request is rejected instead of overwriting the first.
+  - `save_resolution` sets the terminal status in the same transaction, so a crash cannot leave a resolved request `PENDING`.
+  - Intended for a single host. It is not for multi-host deployments or network filesystems.
+
 ### Security
 
 - **Trust-gated MCP client verifies server identity (Phase 1 of #4528).** [breaking]
