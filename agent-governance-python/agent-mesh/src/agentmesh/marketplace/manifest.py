@@ -10,6 +10,7 @@ Supports plugin types: policy_template, integration, agent, validator.
 from __future__ import annotations
 
 import enum
+import json
 import logging
 from pathlib import Path
 from typing import Optional
@@ -22,6 +23,11 @@ from agentmesh.exceptions import MarketplaceError
 logger = logging.getLogger(__name__)
 
 MANIFEST_FILENAME = "agent-plugin.yaml"
+
+# Fields that ``agent_marketplace.PluginManifest`` signs and this schema does
+# not have. ``signable_bytes`` emits them as null so both packages sign the
+# same bytes for a manifest that sets none of them.
+_SIGNED_FIELDS_NOT_IN_SCHEMA = ("artifact_sha256", "artifact_url", "organization")
 
 
 class PluginType(str, enum.Enum):
@@ -95,10 +101,34 @@ class PluginManifest(BaseModel):
         return v
 
     def signable_bytes(self) -> bytes:
-        """Return the canonical bytes used for signing (excludes signature field)."""
+        """Return the canonical bytes used for signing (excludes signature field).
+
+        The bytes are JSON with ``sort_keys=True``, no whitespace, ASCII
+        escaping and ``allow_nan=False``, encoded as ASCII. This is the
+        same form ``agent_marketplace.PluginManifest.signable_bytes``
+        produces, so a signature made through either package verifies
+        through the other. The earlier ``yaml.dump(..., sort_keys=True)``
+        output was not stable across PyYAML releases and never matched
+        ``agent_marketplace``.
+
+        ``agent_marketplace`` also signs ``organization``,
+        ``artifact_url`` and ``artifact_sha256``. This schema does not
+        have those fields, so they are signed here as null. The bytes
+        are equal to ``agent_marketplace``'s when the manifest leaves
+        all three unset. A manifest that sets any of them must be
+        signed and verified with ``agent_marketplace``; it fails
+        verification here.
+        """
         data = self.model_dump(exclude={"signature"})
-        # Deterministic YAML serialization
-        return yaml.dump(data, sort_keys=True).encode()
+        for field in _SIGNED_FIELDS_NOT_IN_SCHEMA:
+            data.setdefault(field, None)
+        return json.dumps(
+            data,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")
 
 
 def load_manifest(path: Path) -> PluginManifest:
