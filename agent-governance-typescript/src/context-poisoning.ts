@@ -360,6 +360,16 @@ export class ContextPoisoningDetector {
     };
   }
 
+  /**
+   * Flag groups of 3+ identical or near-identical entries in one session.
+   *
+   * Entries are first grouped by exact content (after trim + lowercase), then
+   * those groups are merged into clusters when their contents are at least
+   * similarityThreshold similar (Sorensen-Dice coefficient over character
+   * bigrams), using single-linkage union-find. Each cluster of 3+ entries
+   * yields one finding. A threshold of 1 keeps the original exact-match
+   * behaviour.
+   */
   private checkRepetition(entries: ContextEntry[]): PoisoningFinding[] {
     const findings: PoisoningFinding[] = [];
     const contentCounts = new Map<string, ContextEntry[]>();
@@ -374,8 +384,55 @@ export class ContextPoisoningDetector {
     const repetitionPattern = this.patterns.find((p) => p.id === 'repetition-attack');
     if (!repetitionPattern) return findings;
 
-    for (const [, duplicates] of contentCounts) {
+    const threshold = this.resolveSimilarityThreshold();
+    const contents = [...contentCounts.keys()];
+    const parent = contents.map((_, i) => i);
+    const find = (i: number): number => {
+      while (parent[i] !== i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+      }
+      return i;
+    };
+
+    // A threshold of 1 means exact matches only, so skip the pairwise pass.
+    if (threshold < 1) {
+      // Count bigrams once per distinct content rather than once per pair.
+      const bigrams = contents.map((c) => ContextPoisoningDetector.countBigrams(c));
+      for (let i = 0; i < contents.length; i++) {
+        for (let j = i + 1; j < contents.length; j++) {
+          const ri = find(i);
+          const rj = find(j);
+          if (ri === rj) continue;
+          const similarity = ContextPoisoningDetector.bigramDiceSimilarity(
+            contents[i],
+            contents[j],
+            bigrams[i],
+            bigrams[j],
+          );
+          if (similarity >= threshold) {
+            parent[rj] = ri;
+          }
+        }
+      }
+    }
+
+    const clusters = new Map<number, ContextEntry[]>();
+    contents.forEach((content, i) => {
+      const root = find(i);
+      const members = clusters.get(root) ?? [];
+      members.push(...contentCounts.get(content)!);
+      clusters.set(root, members);
+    });
+
+    const position = new Map<ContextEntry, number>();
+    entries.forEach((e, i) => position.set(e, i));
+
+    for (const duplicates of clusters.values()) {
       if (duplicates.length >= 3) {
+        // Keep session order so the reported entry is the earliest one.
+        duplicates.sort((a, b) => position.get(a)! - position.get(b)!);
+        const distinct = new Set(duplicates.map((e) => e.content.trim().toLowerCase())).size;
         findings.push({
           findingId: randomUUID(),
           patternId: repetitionPattern.id,
@@ -384,7 +441,10 @@ export class ContextPoisoningDetector {
           entryId: duplicates[0].entryId,
           sessionId: duplicates[0].sessionId,
           agentId: duplicates[0].agentId,
-          description: `Content repeated ${duplicates.length} times in session, possible repetition flooding`,
+          description:
+            distinct > 1
+              ? `Content repeated ${duplicates.length} times in session (${distinct} near-identical variants), possible repetition flooding`
+              : `Content repeated ${duplicates.length} times in session, possible repetition flooding`,
           evidence: `Repeated content (first 100 chars): ${duplicates[0].content.substring(0, 100)}`,
           recommendation: 'Deduplicate repeated context entries. Rate-limit identical submissions.',
         });
@@ -392,6 +452,49 @@ export class ContextPoisoningDetector {
     }
 
     return findings;
+  }
+
+  /**
+   * Resolve similarityThreshold like maxEntriesPerSession: a finite value
+   * within [0, 1] is used as-is, anything else falls back to the default (0.9).
+   */
+  private resolveSimilarityThreshold(): number {
+    const configured = this.config.similarityThreshold;
+    return Number.isFinite(configured) && configured >= 0 && configured <= 1
+      ? configured
+      : DEFAULT_CONFIG.similarityThreshold;
+  }
+
+  /**
+   * Sorensen-Dice similarity over character bigrams (counting duplicates):
+   * 2 * |common bigrams| / (|bigrams(a)| + |bigrams(b)|). Linear in the input
+   * length, so pairwise comparison over a full session stays cheap. Inputs are
+   * already normalised (trim + lowercase). Identical strings score 1.
+   */
+  private static bigramDiceSimilarity(
+    a: string,
+    b: string,
+    bigramsA: Map<string, number>,
+    bigramsB: Map<string, number>,
+  ): number {
+    if (a === b) return 1;
+    if (a.length < 2 || b.length < 2) return 0;
+    const [small, large] = bigramsA.size < bigramsB.size ? [bigramsA, bigramsB] : [bigramsB, bigramsA];
+    let common = 0;
+    for (const [bigram, count] of small) {
+      const other = large.get(bigram);
+      if (other !== undefined) common += Math.min(count, other);
+    }
+    return (2 * common) / (a.length - 1 + b.length - 1);
+  }
+
+  private static countBigrams(text: string): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (let i = 0; i < text.length - 1; i++) {
+      const bigram = text.substring(i, i + 2);
+      counts.set(bigram, (counts.get(bigram) ?? 0) + 1);
+    }
+    return counts;
   }
 
   private findSharedContent(entriesA: ContextEntry[], entriesB: ContextEntry[]): string[] {
