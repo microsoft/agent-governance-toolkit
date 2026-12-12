@@ -19,6 +19,20 @@ from agent_compliance.security import (
 class TestSecurityFinding:
     """Tests for SecurityFinding class."""
 
+    def test_pep604_annotations_are_not_evaluated_at_import(self):
+        """Regression: PEP 604 `int | None` must not be evaluated at
+        import time. On Python 3.9 `int | None` raises TypeError unless
+        `from __future__ import annotations` is present; with it, the
+        annotation is kept as a string.
+        """
+        from agent_compliance.security import scanner
+
+        annotations = scanner.SecurityFinding.__init__.__annotations__
+        assert annotations["line"] == "int | None"
+        assert annotations["code"] == "str | None"
+        assert annotations["cwe"] == "str | None"
+        assert annotations["cve"] == "str | None"
+
     def test_is_blocking_critical(self):
         """Test that critical findings are blocking."""
         finding = SecurityFinding(

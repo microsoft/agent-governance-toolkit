@@ -25,12 +25,11 @@ import importlib
 import inspect
 import json
 import logging
-import marshal
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from types import ModuleType
+from types import CodeType, ModuleType
 from typing import Any, Optional
 
 from agent_compliance.verify import _validate_module_name
@@ -184,25 +183,103 @@ def _hash_file(path: str) -> str:
 
 
 def _hash_function_bytecode(func: Callable[..., Any]) -> str:
-    """SHA-256 hash of a function's compiled code object.
+    """SHA-256 hash of a canonical serialization of a function's code.
 
-    Hashes the marshalled :class:`code` object (which covers
-    ``co_code``, ``co_consts``, ``co_names``, ``co_varnames``,
-    ``co_freevars``, ``co_cellvars``, ``co_argcount``, nested code
-    objects, and every other attribute marshal serialises) so that
-    swapping in a different implementation with the same opcode bytes
-    but different name references, decorators, or nested closures
-    produces a different hash.
+    The code object is normalized into a recursively sorted tuple tree
+    covering ``co_code``, ``co_consts``, ``co_names``, ``co_varnames``,
+    ``co_freevars``, ``co_cellvars``, argument counts, flags, nested
+    code objects, and line tables, then serialized as canonical JSON
+    before hashing. ``co_filename`` is deliberately excluded so the
+    same function hashes identically regardless of where the package
+    is installed.
 
-    The previous implementation hashed only ``co_code`` and
-    ``str(co_consts)`` — an attacker who could substitute a function
-    with the same opcode sequence but different ``co_names`` (renamed
-    name lookups), decorators, or nested code objects would produce
-    an identical hash and slip past the integrity check.
+    Unlike ``marshal.dumps``, this is path-independent and does not
+    emit interned-string FLAG_REF references whose residency depends
+    on import order or the process-wide intern table, so a baseline
+    generated on one machine/process can be verified byte-identical on
+    another. Swapping in a different implementation with the same
+    opcode bytes but different name references, decorators, or nested
+    closures still produces a different hash.
     """
-    h = hashlib.sha256()
-    h.update(marshal.dumps(func.__code__))
-    return h.hexdigest()
+    canonical = _canonical_code(func.__code__)
+    serialized = json.dumps(
+        canonical,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _canonical_code(code: CodeType) -> list[Any]:
+    """Recursively normalize a code object into a JSON-serializable tree.
+
+    ``co_filename`` is excluded. Nested code objects in ``co_consts``
+    are normalized recursively. String interning is irrelevant because
+    the tree is rebuilt from attribute values, not marshal output.
+    """
+    exceptiontable = getattr(code, "co_exceptiontable", b"")
+    if hasattr(code, "co_linetable"):
+        linetable = code.co_linetable
+    elif hasattr(code, "co_lnotab"):
+        linetable = code.co_lnotab
+    else:
+        linetable = b""
+    return [
+        "code",
+        code.co_argcount,
+        getattr(code, "co_posonlyargcount", 0),
+        code.co_kwonlyargcount,
+        code.co_nlocals,
+        code.co_stacksize,
+        code.co_flags,
+        [_canonical_const(const) for const in code.co_consts],
+        list(code.co_names),
+        list(code.co_varnames),
+        list(code.co_freevars),
+        list(code.co_cellvars),
+        code.co_name,
+        getattr(code, "co_qualname", code.co_name),
+        code.co_firstlineno,
+        code.co_code.hex(),
+        linetable.hex() if isinstance(linetable, bytes) else str(linetable),
+        exceptiontable.hex()
+        if isinstance(exceptiontable, bytes)
+        else str(exceptiontable),
+    ]
+
+
+def _canonical_const(value: Any) -> list[Any]:
+    """Normalize a code constant into a canonical JSON-serializable form."""
+    if isinstance(value, CodeType):
+        return _canonical_code(value)
+    if value is None:
+        return ["none"]
+    if value is Ellipsis:
+        return ["ellipsis"]
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, int):
+        return ["int", value]
+    if isinstance(value, float):
+        return ["float", repr(value)]
+    if isinstance(value, complex):
+        return ["complex", repr(value.real), repr(value.imag)]
+    if isinstance(value, str):
+        return ["str", value]
+    if isinstance(value, bytes):
+        return ["bytes", value.hex()]
+    if isinstance(value, tuple):
+        return ["tuple", [_canonical_const(item) for item in value]]
+    if isinstance(value, frozenset):
+        items = [_canonical_const(item) for item in value]
+        items.sort(
+            key=lambda item: json.dumps(
+                item, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+            )
+        )
+        return ["frozenset", items]
+    return ["unknown", type(value).__name__, repr(value)]
 
 
 def _resolve_function(module: ModuleType, dotted_name: str) -> Any | None:
