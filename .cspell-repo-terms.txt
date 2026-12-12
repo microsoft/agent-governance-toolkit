@@ -1372,3 +1372,6 @@ deadbeefdeadbeef
 gaierror
 getaddrinfo
 sockaddr
+
+# --- agent-os control-plane AgentResourceQuota bandwidth field (PR #4537) ---
+mbps
