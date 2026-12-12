@@ -94,9 +94,11 @@ impl McpSlidingRateLimiter {
         clock: Arc<dyn Clock>,
         store: Arc<dyn McpRateLimitStore>,
     ) -> Result<Self, McpError> {
-        if max_requests == 0 || window.is_zero() {
+        // The store works in whole seconds; a window under one second would
+        // truncate to 0 there, keep no events and allow every request.
+        if max_requests == 0 || window.as_secs() == 0 {
             return Err(McpError::InvalidConfig(
-                "rate limiter requires max_requests > 0 and window > 0",
+                "rate limiter requires max_requests > 0 and a window of at least one second",
             ));
         }
         Ok(Self {
@@ -168,5 +170,19 @@ mod tests {
         assert!(limiter.check("agent").unwrap().allowed);
         clock.advance(Duration::from_secs(11)).unwrap();
         assert!(limiter.check("agent").unwrap().allowed);
+    }
+
+    #[test]
+    fn rejects_window_shorter_than_one_second() {
+        // The store counts in whole seconds, so a sub-second window would
+        // become 0 and retain no events, allowing every request.
+        let clock = Arc::new(FixedClock::new(SystemTime::UNIX_EPOCH));
+        let result = McpSlidingRateLimiter::new(
+            1,
+            Duration::from_millis(500),
+            clock,
+            Arc::new(InMemoryRateLimitStore::default()),
+        );
+        assert!(matches!(result, Err(McpError::InvalidConfig(_))));
     }
 }
