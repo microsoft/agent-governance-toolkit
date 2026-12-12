@@ -42,14 +42,111 @@ from agent_sandbox.sandbox_provider import (
 logger = logging.getLogger(__name__)
 
 
-class _LowLevelExecUnavailable(Exception):
-    """Raised internally when the low-level Docker exec API doesn't
-    produce a usable result and we should fall back to the high-level
-    ``container.exec_run`` path. Surfaces in tests that mock only the
-    high-level API; real Docker daemons return tuple output and never
-    trigger this fallback.
-    """
+# Environment variable that tags a timed exec so the provider can find
+# its processes from inside the container when the timeout expires. The
+# ``Pid`` reported by ``exec_inspect`` is in the Docker daemon's PID
+# namespace and cannot be signalled from inside the container, and the
+# Docker API has no call to signal an exec. The value is a random
+# per-exec id and carries no host information.
+_EXEC_MARKER_ENV = "AGT_SANDBOX_EXEC_ID"
 
+# cspell:ignore getpid listdir
+# Run inside the container as ``python3 -c <script> <NAME=value>``:
+# SIGKILLs every process whose environment carries the marker (the timed
+# exec and any children that inherited it) and exits 0 if at least one
+# process was signalled, 3 otherwise. Python rather than ``kill`` or a
+# shell because the hardened image exposes neither, and the default
+# image has no ``kill`` binary.
+_KILL_MARKED_PROCESSES_SCRIPT = """\
+import os
+import signal
+import sys
+
+marker = sys.argv[1].encode()
+own_pid = os.getpid()
+signalled = 0
+for entry in os.listdir("/proc"):
+    if not entry.isdigit() or int(entry) == own_pid:
+        continue
+    try:
+        with open("/proc/" + entry + "/environ", "rb") as handle:
+            environ = handle.read()
+    except OSError:
+        continue
+    if marker in environ.split(b"\\0"):
+        try:
+            os.kill(int(entry), signal.SIGKILL)
+        except OSError:
+            continue
+        signalled += 1
+sys.exit(0 if signalled else 3)
+"""
+
+
+# How long to wait for the exec stream to close after a kill before
+# escalating (or giving up on) the worker thread.
+_POST_KILL_JOIN_SECONDS = 2.0
+
+# Time allowed, after a timeout or a stream error, for stopping the exec:
+# the in-container kill, the container kill if that fails, and the final
+# exec_inspect. Every Docker call made in that window is bounded by one
+# deadline, so ``run`` returns within ``timeout_seconds`` plus this
+# budget even when the Docker daemon stops answering. The in-container
+# kill may use at most half of it, which keeps time for the container
+# kill.
+_CLEANUP_BUDGET_SECONDS = 5.0
+
+# Poll interval while waiting for Docker to report a killed exec as
+# no longer running.
+_EXEC_STOP_POLL_SECONDS = 0.05
+
+
+def _call_before_deadline(
+    fn: Callable[[], Any],
+    deadline: float,
+    what: str,
+    agent_id: str,
+) -> tuple[bool, Any]:
+    """Call ``fn`` in a worker thread and wait for it until ``deadline``.
+
+    Returns ``(True, value)`` if ``fn`` returned in time, ``(False,
+    None)`` if it raised, did not return before the deadline, or the
+    deadline had already passed. A call that misses the deadline keeps
+    running in its daemon thread, but the caller no longer waits for it.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        logger.warning(
+            "Skipped %s for agent '%s': the cleanup deadline has passed.",
+            what,
+            agent_id,
+        )
+        return False, None
+    holder: dict[str, Any] = {}
+
+    def _target() -> None:
+        try:
+            holder["value"] = fn()
+        except Exception as exc:
+            holder["error"] = exc
+
+    worker = threading.Thread(target=_target, daemon=True)
+    worker.start()
+    worker.join(timeout=remaining)
+    if worker.is_alive():
+        logger.warning(
+            "%s for agent '%s' did not return before the cleanup "
+            "deadline.",
+            what,
+            agent_id,
+        )
+        return False, None
+    if "error" in holder:
+        logger.warning(
+            "%s for agent '%s' failed: %s", what, agent_id, holder["error"],
+        )
+        return False, None
+    return True, holder.get("value")
 
 _OUTPUT_TRUNCATED_MARKER = "\n[...output truncated at byte limit]\n"
 
@@ -751,8 +848,8 @@ class DockerSandboxProvider(SandboxProvider):
 
             if cfg.timeout_seconds and cfg.timeout_seconds > 0:
                 # Timeout path: drive exec_create + exec_start through
-                # the low-level API so we hold the exec_id and can
-                # kill the specific PID on timeout instead of
+                # the low-level API so the exec can be tagged and its
+                # processes killed on timeout instead of
                 # ``container.kill()``ing the whole container — which
                 # would destroy guest state shared across multiple
                 # execute_code calls in the same session.
@@ -835,13 +932,16 @@ class DockerSandboxProvider(SandboxProvider):
     ) -> Any:
         """Run ``command`` in a thread with a timeout.
 
-        On timeout, attempt to kill only the offending exec process by
-        looking up its PID via the low-level Docker exec API and
-        sending SIGKILL via ``container.exec_run(['kill', '-9', pid])``.
-        Falls back to ``container.kill()`` only if PID-targeted kill
-        fails — which destroys guest state from prior execute_code
-        calls in the same session, but is the only safe fallback when
-        we can't address the runaway exec specifically.
+        The exec is tagged with a random ``_EXEC_MARKER_ENV`` value. On
+        timeout, :meth:`_kill_timed_out_exec` SIGKILLs the processes
+        carrying that value from inside the container, which leaves the
+        container and any state from earlier calls in the session
+        intact. If that does not stop the exec, the whole container is
+        killed instead: guest state is lost, but the timeout holds.
+
+        ``command`` is started at most once. After the exec has been
+        started, a timeout or a stream error is reported as the result
+        and never retried through another path.
 
         Uses ``stream=True`` with a byte cap to prevent memory
         exhaustion from adversarial container output.
@@ -849,86 +949,24 @@ class DockerSandboxProvider(SandboxProvider):
         from types import SimpleNamespace
 
         result_holder: dict[str, Any] = {}
-        # Best-effort: look up the exec_id via the low-level API
-        # *before* starting the run so we can target it on timeout.
-        # Real Docker returns ``{"Id": "..."}``; tests using MagicMock
-        # may return a Mock — in that case ``exec_id`` is a Mock too
-        # but we'll fall back to container.kill() if PID lookup fails.
+        marker = uuid.uuid4().hex
+        api = self._client.api
+        # Real Docker returns ``{"Id": "..."}``. Tests that mock only the
+        # high-level API return a Mock here; nothing has been started in
+        # that case, so falling back to ``container.exec_run`` is safe.
         exec_id: Any = None
-        try:
-            api = self._client.api
-            create_result = api.exec_create(
-                container.id,
-                command,
-                environment=sanitized_env,
-                workdir="/workspace",
-                stdout=True,
-                stderr=True,
-            )
-            if isinstance(create_result, dict):
-                exec_id = create_result.get("Id")
+        create_result = api.exec_create(
+            container.id,
+            command,
+            environment={**sanitized_env, _EXEC_MARKER_ENV: marker},
+            workdir="/workspace",
+            stdout=True,
+            stderr=True,
+        )
+        if isinstance(create_result, dict):
+            exec_id = create_result.get("Id")
 
-            if exec_id is None:
-                raise _LowLevelExecUnavailable()
-
-            def _stream() -> None:
-                try:
-                    gen = api.exec_start(
-                        exec_id, stream=True, demux=True,
-                    )
-                    stdout, stderr, truncated = _consume_stream_capped(
-                        gen, output_max_bytes,
-                    )
-                    result_holder["output"] = (stdout, stderr)
-                    result_holder["truncated"] = truncated
-                except Exception as exc:  # pragma: no cover - defensive
-                    result_holder["error"] = exc
-
-            thread = threading.Thread(target=_stream, daemon=True)
-            thread.start()
-            thread.join(timeout=timeout_seconds)
-
-            if thread.is_alive():
-                timed_out.set()
-                self._kill_timed_out_exec(
-                    container=container,
-                    api=api,
-                    exec_id=exec_id,
-                    agent_id=agent_id,
-                )
-                thread.join(timeout=2.0)
-
-            output = result_holder.get("output")
-            # Validate the output shape — must be a (stdout, stderr)
-            # tuple of bytes-or-None. Anything else (e.g. a MagicMock
-            # that some tests don't bother to configure) means the
-            # low-level API isn't actually wired up in this
-            # environment; fall back to container.exec_run so the
-            # caller still gets a real result.
-            if not (isinstance(output, tuple) and len(output) == 2):
-                raise _LowLevelExecUnavailable()
-
-            try:
-                inspect_after = api.exec_inspect(exec_id) or {}
-            except Exception:
-                inspect_after = {}
-            if isinstance(inspect_after, dict):
-                exit_code = inspect_after.get("ExitCode")
-            else:
-                exit_code = None
-            if exit_code is None:
-                exit_code = -1 if timed_out.is_set() else 0
-
-            return SimpleNamespace(exit_code=exit_code, output=output)
-
-        except _LowLevelExecUnavailable:
-            # Low-level API didn't produce a usable result (typical in
-            # tests that only mock container.exec_run). Run the
-            # high-level wrapper in a thread so we still honour the
-            # timeout — but without exec-id-scoped kill, we can only
-            # signal ``timed_out`` and let the watchdog kill the
-            # container as the prior implementation did. Real
-            # production deployments hit the low-level path above.
+        if exec_id is None:
             return self._run_with_legacy_timeout(
                 container=container,
                 agent_id=agent_id,
@@ -938,40 +976,239 @@ class DockerSandboxProvider(SandboxProvider):
                 timed_out=timed_out,
             )
 
+        def _stream() -> None:
+            try:
+                gen = api.exec_start(
+                    exec_id, stream=True, demux=True,
+                )
+                stdout, stderr, truncated = _consume_stream_capped(
+                    gen, output_max_bytes,
+                )
+                result_holder["output"] = (stdout, stderr)
+                result_holder["truncated"] = truncated
+            except Exception as exc:
+                result_holder["error"] = exc
+
+        thread = threading.Thread(target=_stream, daemon=True)
+        thread.start()
+        thread.join(timeout=timeout_seconds)
+
+        # From here on every wait and Docker call is bounded by one
+        # cleanup deadline; see _CLEANUP_BUDGET_SECONDS.
+        cleanup_deadline = time.monotonic() + _CLEANUP_BUDGET_SECONDS
+
+        if thread.is_alive():
+            timed_out.set()
+            exec_kill_deadline = time.monotonic() + _CLEANUP_BUDGET_SECONDS / 2
+            if self._kill_timed_out_exec(
+                container=container,
+                marker=marker,
+                agent_id=agent_id,
+                deadline=exec_kill_deadline,
+            ):
+                thread.join(
+                    timeout=self._time_left(
+                        exec_kill_deadline, _POST_KILL_JOIN_SECONDS,
+                    )
+                )
+            if thread.is_alive():
+                # The exec is still running: stopping it matters more
+                # than keeping the session's guest state.
+                logger.warning(
+                    "Timed-out exec for agent '%s' could not be stopped "
+                    "on its own; killing the container. Guest state in "
+                    "this session is lost.",
+                    agent_id,
+                )
+                self._kill_container(container, agent_id, cleanup_deadline)
+                thread.join(
+                    timeout=self._time_left(
+                        cleanup_deadline, _POST_KILL_JOIN_SECONDS,
+                    )
+                )
+
+        output = result_holder.get("output")
+        if not (isinstance(output, tuple) and len(output) == 2):
+            captured = result_holder.get("error")
+            if captured is not None and not timed_out.is_set():
+                # The exec failed after it was started. Docker may have
+                # started the command, so stop it before surfacing the
+                # error through the caller's handler. The command is
+                # never run again.
+                self._stop_failed_exec(
+                    container=container,
+                    exec_id=exec_id,
+                    marker=marker,
+                    agent_id=agent_id,
+                    deadline=cleanup_deadline,
+                )
+                raise captured
+            output = (None, None)
+
+        inspect_after: Any = None
+        if timed_out.is_set():
+            _, inspect_after = _call_before_deadline(
+                lambda: api.exec_inspect(exec_id),
+                cleanup_deadline,
+                "exec_inspect after timeout",
+                agent_id,
+            )
+        else:
+            try:
+                inspect_after = api.exec_inspect(exec_id)
+            except Exception:
+                inspect_after = None
+        if isinstance(inspect_after, dict):
+            exit_code = inspect_after.get("ExitCode")
+        else:
+            exit_code = None
+        if exit_code is None:
+            exit_code = -1 if timed_out.is_set() else 0
+
+        return SimpleNamespace(exit_code=exit_code, output=output)
+
+    @staticmethod
+    def _time_left(deadline: float, cap: float) -> float:
+        """Seconds until ``deadline``, at most ``cap`` and never negative."""
+        return max(0.0, min(cap, deadline - time.monotonic()))
+
+    def _run_exec_kill_script(
+        self,
+        container: Any,
+        marker: str,
+        agent_id: str,
+        deadline: float,
+    ) -> int | None:
+        """Run :data:`_KILL_MARKED_PROCESSES_SCRIPT` in the container.
+
+        Returns the script's exit code: 0 if it signalled at least one
+        process carrying ``marker``, 3 if none was found. Any other value
+        means the script did not run as intended (``exec_run`` reports a
+        missing ``python3`` through the exit code, not an exception).
+        Returns ``None`` if the call raised or missed ``deadline``.
+        """
+        ok, result = _call_before_deadline(
+            lambda: container.exec_run(
+                [
+                    "python3",
+                    "-c",
+                    _KILL_MARKED_PROCESSES_SCRIPT,
+                    f"{_EXEC_MARKER_ENV}={marker}",
+                ]
+            ),
+            deadline,
+            "Exec kill",
+            agent_id,
+        )
+        if not ok:
+            return None
+        exit_code = getattr(result, "exit_code", None)
+        return exit_code if isinstance(exit_code, int) else None
+
     def _kill_timed_out_exec(
         self,
         container: Any,
-        api: Any,
-        exec_id: Any,
+        marker: str,
         agent_id: str,
+        deadline: float,
+    ) -> bool:
+        """SIGKILL the timed-out exec's processes inside the container.
+
+        Returns ``True`` only if the kill script reports that it
+        signalled at least one process before ``deadline``. Images
+        without ``python3``, a failed call or a missed deadline give
+        ``False``, and the caller falls back to killing the container.
+        """
+        exit_code = self._run_exec_kill_script(
+            container, marker, agent_id, deadline,
+        )
+        if exit_code == 0:
+            return True
+        logger.warning(
+            "Exec kill for agent '%s' did not stop the timed-out exec "
+            "(exit code %r).",
+            agent_id,
+            exit_code,
+        )
+        return False
+
+    def _kill_container(
+        self,
+        container: Any,
+        agent_id: str,
+        deadline: float,
+    ) -> bool:
+        """``container.kill()``, bounded by ``deadline``."""
+        ok, _ = _call_before_deadline(
+            container.kill, deadline, "Container kill", agent_id,
+        )
+        return ok
+
+    def _exec_running(
+        self, exec_id: str, agent_id: str, deadline: float,
+    ) -> bool | None:
+        """Docker's ``Running`` flag for ``exec_id``, or ``None`` if unknown."""
+        ok, info = _call_before_deadline(
+            lambda: self._client.api.exec_inspect(exec_id),
+            deadline,
+            "exec_inspect",
+            agent_id,
+        )
+        if not ok or not isinstance(info, dict):
+            return None
+        running = info.get("Running")
+        return running if isinstance(running, bool) else None
+
+    def _stop_failed_exec(
+        self,
+        container: Any,
+        exec_id: str,
+        marker: str,
+        agent_id: str,
+        deadline: float,
     ) -> None:
-        """Best-effort kill of a timed-out exec process by PID."""
-        try:
-            info = api.exec_inspect(exec_id) or {}
-            pid = info.get("Pid", 0) if isinstance(info, dict) else 0
-            if isinstance(pid, int) and pid > 0:
-                # Send SIGKILL to the specific exec process from
-                # inside the container. Doesn't touch any other exec
-                # or the container's main process.
-                container.exec_run(["kill", "-9", str(pid)])
-                return
-            logger.warning(
-                "Timed-out exec for agent '%s' had no addressable PID; "
-                "falling back to container.kill() — guest state in this "
-                "session will be lost.",
-                agent_id,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed to PID-kill timed-out exec for agent '%s': %s. "
-                "Falling back to container.kill().",
-                agent_id,
-                exc,
-            )
-        try:
-            container.kill()
-        except Exception:
-            pass
+        """Make sure an exec whose stream failed is no longer running.
+
+        The stream can fail after Docker has already started the
+        command, so the error alone says nothing about whether it still
+        runs. Ask Docker first; if it is or may be running, SIGKILL its
+        marked processes and wait for Docker to report it stopped. If
+        that cannot be confirmed before ``deadline``, kill the
+        container: guest state is lost, but nothing is left running.
+        """
+        # Split the budget so a hanging Docker call in one step cannot
+        # starve the next: the first inspect gets at most a quarter, the
+        # in-container kill and its confirmation run until three
+        # quarters, and the container kill keeps the rest.
+        started = time.monotonic()
+        inspect_deadline = min(deadline, started + _CLEANUP_BUDGET_SECONDS / 4)
+        if self._exec_running(exec_id, agent_id, inspect_deadline) is False:
+            return
+        exec_kill_deadline = min(
+            deadline,
+            started + _CLEANUP_BUDGET_SECONDS * 3 / 4,
+        )
+        exit_code = self._run_exec_kill_script(
+            container, marker, agent_id, exec_kill_deadline,
+        )
+        if exit_code == 3:
+            # Nothing in the container carries the marker: the command
+            # never started or has already exited.
+            return
+        if exit_code == 0:
+            while time.monotonic() < exec_kill_deadline:
+                if self._exec_running(
+                    exec_id, agent_id, exec_kill_deadline,
+                ) is False:
+                    return
+                time.sleep(_EXEC_STOP_POLL_SECONDS)
+        logger.warning(
+            "Exec for agent '%s' failed after it was started and could "
+            "not be confirmed stopped; killing the container. Guest "
+            "state in this session is lost.",
+            agent_id,
+        )
+        self._kill_container(container, agent_id, deadline)
 
     def _run_with_legacy_timeout(
         self,
@@ -986,7 +1223,8 @@ class DockerSandboxProvider(SandboxProvider):
 
         Mirrors the prior watchdog behaviour: run ``container.exec_run``
         in a thread, ``container.kill()`` on timeout. Used only when
-        the low-level exec API didn't produce a usable result.
+        the low-level exec API could not create an exec, i.e. before
+        anything has been started.
         """
         result_holder: dict[str, Any] = {}
 
@@ -1007,15 +1245,13 @@ class DockerSandboxProvider(SandboxProvider):
 
         if thread.is_alive():
             timed_out.set()
-            try:
-                container.kill()
-            except Exception as exc:
-                logger.warning(
-                    "Failed to kill container on timeout for agent '%s': %s",
-                    agent_id,
-                    exc,
+            cleanup_deadline = time.monotonic() + _CLEANUP_BUDGET_SECONDS
+            self._kill_container(container, agent_id, cleanup_deadline)
+            thread.join(
+                timeout=self._time_left(
+                    cleanup_deadline, _POST_KILL_JOIN_SECONDS,
                 )
-            thread.join(timeout=2.0)
+            )
 
         result = result_holder.get("result")
         if result is not None:
