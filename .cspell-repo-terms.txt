@@ -1372,3 +1372,6 @@ deadbeefdeadbeef
 gaierror
 getaddrinfo
 sockaddr
+
+# --- agent-os control-plane multimodal module (PR #4535) ---
+multimodal
