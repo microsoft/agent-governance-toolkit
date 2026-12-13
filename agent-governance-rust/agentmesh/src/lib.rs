@@ -21,6 +21,7 @@
 #![cfg_attr(test, allow(deprecated))]
 
 pub mod audit;
+mod audit_store;
 pub mod context;
 pub mod context_audit;
 pub mod control_support;

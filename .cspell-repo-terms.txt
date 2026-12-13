@@ -1372,3 +1372,6 @@ deadbeefdeadbeef
 gaierror
 getaddrinfo
 sockaddr
+# --- Rust audit persistence terms (PR #4730) ---
+rposition
+Hinnant
