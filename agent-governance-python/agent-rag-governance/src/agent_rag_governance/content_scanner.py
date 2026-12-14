@@ -100,32 +100,53 @@ _PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         "SSN",
     ),
-    (
-        # Credit-card BINs:
-        #   Visa            4 followed by 12 or 15 digits
-        #   Mastercard      51-55 followed by 14 digits (legacy 5-series)
-        #   Mastercard      2221-2720 followed by 12 digits (2-series)
-        #   Amex            34 or 37 followed by 13 digits
-        #   Discover        6011 or 65xx followed by 12 digits
-        # Cards are usually written in groups, so the 16-digit forms accept
-        # an optional space or dash after each group of four (4-4-4-4) and
-        # Amex accepts its 4-6-5 grouping. Use ``(?<![A-Za-z0-9])`` /
-        # ``(?![A-Za-z0-9])`` anchors rather than ``\b`` so a card number
-        # glued to ``_`` is still detected, as for the SSN pattern above.
-        re.compile(
-            r"(?<![A-Za-z0-9])(?:"
-            r"(?:4[0-9]{3}"
-            r"|5[1-5][0-9]{2}"
-            r"|2(?:2(?:2[1-9]|[3-9][0-9])|[3-6][0-9]{2}|7(?:[01][0-9]|20))"
-            r"|6(?:011|5[0-9]{2})"
-            r")(?:[ -]?[0-9]{4}){3}"
-            r"|4[0-9]{12}"
-            r"|3[47][0-9]{2}[ -]?[0-9]{6}[ -]?[0-9]{5}"
-            r")(?![A-Za-z0-9])"
-        ),
-        "credit card number",
-    ),
 ]
+
+# Credit-card BINs:
+#   Visa            4 followed by 12 or 15 digits
+#   Mastercard      51-55 followed by 14 digits (legacy 5-series)
+#   Mastercard      2221-2720 followed by 12 digits (2-series)
+#   Amex            34 or 37 followed by 13 digits
+#   Discover        6011 or 65xx followed by 12 digits
+# Cards are usually written in groups, so the 16-digit forms accept
+# an optional space or dash after each group of four (4-4-4-4) and
+# Amex accepts its 4-6-5 grouping. Use ``(?<![A-Za-z0-9])`` /
+# ``(?![A-Za-z0-9])`` anchors rather than ``\b`` so a card number
+# glued to ``_`` is still detected, as for the SSN pattern above.
+# A match must not continue a longer grouped number: it may not follow
+# a digit and a space or dash, and it may not be followed by a dash and
+# a digit or by a space and another group of four digits (an IBAN, an
+# order id). A space and 1 to 3 digits after it (an expiry date or CVV)
+# is still allowed. Each match must also pass the Luhn checksum, see
+# ``_luhn_valid``.
+_CREDIT_CARD_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])(?<![0-9][ -])(?:"
+    r"(?:4[0-9]{3}"
+    r"|5[1-5][0-9]{2}"
+    r"|2(?:2(?:2[1-9]|[3-9][0-9])|[3-6][0-9]{2}|7(?:[01][0-9]|20))"
+    r"|6(?:011|5[0-9]{2})"
+    r")(?:[ -]?[0-9]{4}){3}"
+    r"|4[0-9]{12}"
+    r"|3[47][0-9]{2}[ -]?[0-9]{6}[ -]?[0-9]{5}"
+    r")(?![A-Za-z0-9])(?!-[0-9])(?! [0-9]{4})"
+)
+
+
+def _luhn_valid(number: str) -> bool:
+    """Return True if the digits in *number* pass the Luhn checksum.
+
+    Separators are ignored. Every real card number passes this check,
+    while about nine in ten random digit runs with a card prefix fail it.
+    """
+    total = 0
+    for position, char in enumerate(reversed([c for c in number if c.isdigit()])):
+        digit = int(char)
+        if position % 2 == 1:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        total += digit
+    return total % 10 == 0
 
 
 @dataclass
@@ -205,6 +226,14 @@ class ContentScanner:
                         blocked=True,
                         category="pii",
                         pattern_matched=description,
+                    )
+            for match in _CREDIT_CARD_PATTERN.finditer(normalised):
+                if _luhn_valid(match.group()):
+                    return ScanResult(
+                        chunk_index=index,
+                        blocked=True,
+                        category="pii",
+                        pattern_matched="credit card number",
                     )
 
         return ScanResult(chunk_index=index, blocked=False)

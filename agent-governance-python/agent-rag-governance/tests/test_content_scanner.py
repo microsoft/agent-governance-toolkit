@@ -69,9 +69,9 @@ def test_pii_mastercard_2_series_detected():
     """
     scanner = ContentScanner(["block_pii"])
     samples = [
-        "Card on file: 2221234567890123",
-        "Card on file: 2500000000000004",
-        "Card on file: 2720994567890127",
+        "Card on file: 2221234567890128",
+        "Card on file: 2500000000000001",
+        "Card on file: 2720994567890123",
     ]
     results = scanner.scan(samples)
     for result in results:
@@ -359,3 +359,37 @@ class TestCreditCardForms:
     def test_non_card_digit_groups_pass(self, text):
         result = self.scanner.scan([text])[0]
         assert result.blocked is False, f"Should not block: {text}"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Card prefix and length, but the Luhn checksum fails.
+            "Order #4111-2222-3333-4444",
+            "qty 5100 5200 5300 5400",
+            "Card on file: 4111111111111112",
+            # A 16-digit window inside a longer grouped number.
+            "IBAN NL91 4170 5432 1000 1234 56",
+            "Account 4111-1111-1111-1111-01",
+            "Account 4111 1111 1111 1111 1234",
+            "Account 1234 4111 1111 1111 1111",
+            "Account 12-4111-1111-1111-1111",
+        ],
+    )
+    def test_non_card_numbers_with_card_shape_pass(self, text):
+        result = self.scanner.scan([text])[0]
+        assert result.blocked is False, f"Should not block: {text}"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Card 4111 1111 1111 1111 exp 12/27",
+            "Card 4111 1111 1111 1111 12/27 cvv 123",
+            "Card 3782 822463 10005 123",
+            "Card: 4111-1111-1111-1111.",
+            "Order #4111-2222-3333-4444, card 5555 5555 5555 4444",
+        ],
+    )
+    def test_card_next_to_expiry_or_other_numbers_blocked(self, text):
+        result = self.scanner.scan([text])[0]
+        assert result.blocked is True, f"Should block: {text}"
+        assert result.pattern_matched == "credit card number"
