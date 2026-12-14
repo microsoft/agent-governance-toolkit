@@ -1,0 +1,21 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+agent_control_specification_version: 0.4.0-alpha.1
+metadata:
+  name: atr-community-rules
+  version: '1.0'
+extends: []
+policies:
+  atr_community_rules:
+    type: rego
+    bundle: atr-community-rules-bundle
+    query: data.agt.examples.atr.community.result
+intervention_points:
+  input:
+    policy_target: $.input.body
+    policy:
+      id: atr_community_rules
+  output:
+    policy_target: $.output.content
+    policy:
+      id: atr_community_rules
