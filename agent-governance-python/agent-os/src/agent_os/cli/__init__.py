@@ -233,8 +233,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     if staged and not files:
         import subprocess as _sp
         result = _sp.run(
-            ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"],  # noqa: S607 — known CLI tool path
-            capture_output=True, text=True,
+            ["git", "-c", "core.quotepath=false", "diff", "--cached", "--name-only", "--diff-filter=ACM"],  # noqa: S607 — known CLI tool path
+            capture_output=True, text=True, encoding="utf-8",
         )
         files = [f for f in result.stdout.strip().split("\n") if f]
 

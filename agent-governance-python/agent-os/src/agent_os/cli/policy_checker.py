@@ -313,8 +313,8 @@ class PolicyChecker:
         """Check all staged git files for violations."""
         try:
             result = subprocess.run(
-                ['git', 'diff', '--cached', '--name-only'],  # noqa: S607 — known CLI tool path
-                capture_output=True, text=True, check=True
+                ['git', '-c', 'core.quotepath=false', 'diff', '--cached', '--name-only'],  # noqa: S607 — known CLI tool path
+                capture_output=True, text=True, encoding='utf-8', check=True
             )
             files = [f for f in result.stdout.strip().split('\n') if f]
         except subprocess.CalledProcessError:
