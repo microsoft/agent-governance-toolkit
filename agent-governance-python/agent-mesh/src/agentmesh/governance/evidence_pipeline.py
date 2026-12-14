@@ -282,8 +282,8 @@ class EvidencePipeline:
                 )
             )
         if self._accuracy_declaration is not None:
-            exporter.add_accuracy_declaration(self._accuracy_declaration)
             declaration = normalize_accuracy_declaration(self._accuracy_declaration)
+            exporter.add_accuracy_declaration(declaration)
             sources.append(
                 EvidenceSource(
                     source_type="accuracy_declaration",
