@@ -49,7 +49,11 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from .annex_iv import AnnexIVDocument, TechnicalDocumentationExporter
+from .annex_iv import (
+    AnnexIVDocument,
+    TechnicalDocumentationExporter,
+    normalize_accuracy_declaration,
+)
 from .audit import AuditEntry
 from .compliance import ComplianceFramework, ComplianceReport
 from .eu_ai_act import AgentRiskProfile, EUAIActRiskClassifier
@@ -279,11 +283,7 @@ class EvidencePipeline:
             )
         if self._accuracy_declaration is not None:
             exporter.add_accuracy_declaration(self._accuracy_declaration)
-            declaration = (
-                dict(self._accuracy_declaration)
-                if isinstance(self._accuracy_declaration, Mapping)
-                else self._accuracy_declaration.model_dump(mode="json")
-            )
+            declaration = normalize_accuracy_declaration(self._accuracy_declaration)
             sources.append(
                 EvidenceSource(
                     source_type="accuracy_declaration",
@@ -366,25 +366,27 @@ class EvidencePipeline:
         entries: list[AuditEntry] = []
         try:
             count = 0
-            raw = self._audit_log_path.read_bytes()
-            for line in raw.decode("utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    data = json.loads(line)
-                    entry = AuditEntry(**data)
-                    entries.append(entry)
-                    count += 1
-                except Exception:
-                    continue
+            digest = hashlib.sha256()
+            with self._audit_log_path.open("rb") as handle:
+                for raw_line in handle:
+                    digest.update(raw_line)
+                    line = raw_line.decode("utf-8").strip()
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                        entry = AuditEntry(**data)
+                        entries.append(entry)
+                        count += 1
+                    except Exception:
+                        continue
 
             sources.append(
                 EvidenceSource(
                     source_type="audit_log",
                     path=str(self._audit_log_path),
                     record_count=count,
-                    sha256=_sha256_hex(raw),
+                    sha256=digest.hexdigest(),
                 )
             )
         except Exception as exc:

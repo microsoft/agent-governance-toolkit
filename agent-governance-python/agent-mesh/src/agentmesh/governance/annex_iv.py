@@ -14,8 +14,10 @@ References:
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from enum import Enum
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -32,6 +34,61 @@ from .policy import Policy
 _PLACEHOLDER = (
     "<!-- DEPLOYER ACTION REQUIRED: " "This section requires deployer-provided content. -->"
 )
+
+
+# Accepted spellings: AccuracyDeclaration fields and to_compliance_section() keys.
+_THRESHOLD_KEYS = {
+    "metric_name": ("metric_name", "metric"),
+    "minimum_value": ("minimum_value", "minimum"),
+    "recommended_value": ("recommended_value", "recommended"),
+}
+
+# Units for which the declared value is an upper bound.
+_INVERSE_UNITS = ("rate", "delta")
+
+
+def normalize_accuracy_declaration(declaration: Mapping[str, Any] | BaseModel) -> dict[str, Any]:
+    """Return a deep-copied, canonical form of an accuracy declaration.
+
+    Accepts the ``agent-sre`` ``AccuracyDeclaration`` model, its
+    ``to_compliance_section()`` output, or a mapping with the same fields.
+
+    Raises:
+        TypeError: If ``declaration`` is neither a mapping nor a pydantic model.
+        ValueError: If ``declared_thresholds`` is empty or a threshold lacks
+            a metric name or minimum value.
+    """
+    if isinstance(declaration, BaseModel):
+        data = declaration.model_dump(mode="json")
+    elif isinstance(declaration, Mapping):
+        data = copy.deepcopy(dict(declaration))
+    else:
+        raise TypeError("declaration must be a mapping or a pydantic model")
+
+    thresholds = data.get("declared_thresholds")
+    if (
+        not isinstance(thresholds, list)
+        or not thresholds
+        or not all(isinstance(t, Mapping) for t in thresholds)
+    ):
+        raise ValueError("declared_thresholds must be a non-empty list of mappings")
+
+    canonical: list[dict[str, Any]] = []
+    for threshold in thresholds:
+        item = dict(threshold)
+        for key, aliases in _THRESHOLD_KEYS.items():
+            for alias in aliases[1:]:
+                if key not in item and alias in item:
+                    item[key] = item.pop(alias)
+        if not item.get("metric_name") or item.get("minimum_value") is None:
+            raise ValueError("each declared threshold needs a metric name and a minimum value")
+        canonical.append(item)
+    data["declared_thresholds"] = canonical
+
+    tier = data.get("risk_tier")
+    if isinstance(tier, Enum):
+        data["risk_tier"] = tier.value
+    return data
 
 
 class AnnexIVSection(BaseModel):
@@ -175,17 +232,11 @@ class TechnicalDocumentationExporter:
             declaration: The accuracy declaration as a pydantic model or mapping.
 
         Raises:
-            ValueError: If ``declared_thresholds`` is not a list of mappings.
+            TypeError: If ``declaration`` is not a mapping or pydantic model.
+            ValueError: If ``declared_thresholds`` is empty or a threshold
+                lacks a metric name or minimum value.
         """
-        data = (
-            dict(declaration)
-            if isinstance(declaration, Mapping)
-            else declaration.model_dump(mode="json")
-        )
-        thresholds = data.get("declared_thresholds", [])
-        if not isinstance(thresholds, list) or not all(isinstance(t, Mapping) for t in thresholds):
-            raise ValueError("declared_thresholds must be a list of mappings")
-        self._accuracy_declaration = data
+        self._accuracy_declaration = normalize_accuracy_declaration(declaration)
 
     # ----- export -----
 
@@ -258,8 +309,12 @@ class TechnicalDocumentationExporter:
             lines.append("### Risk Classification (EU AI Act Art. 6)")
             lines.append("")
             lines.append(f"**Risk level:** {rc.risk_level.value}")
-            for trigger in rc.triggers:
-                lines.append(f"- {trigger}")
+            if rc.triggers:
+                lines.append("")
+                for trigger in rc.triggers:
+                    lines.append(f"- {trigger}")
+            if rc.exemptions_applied or rc.profiling_override:
+                lines.append("")
             if rc.exemptions_applied:
                 lines.append(f"**Art. 6(3) exemptions applied:** {', '.join(rc.exemptions_applied)}")
             if rc.profiling_override:
@@ -468,13 +523,16 @@ class TechnicalDocumentationExporter:
             lines.append("")
             if declaration.get("risk_tier"):
                 lines.append(f"**Risk tier:** {declaration['risk_tier']}")
-            for threshold in declaration.get("declared_thresholds", []):
-                lines.append(
-                    f"- **{threshold.get('metric_name')}:** "
-                    f"minimum {threshold.get('minimum_value')}, "
-                    f"recommended {threshold.get('recommended_value')} "
-                    f"({threshold.get('unit', 'ratio')})"
-                )
+            for threshold in declaration["declared_thresholds"]:
+                unit = threshold.get("unit", "ratio")
+                op = "<=" if unit in _INVERSE_UNITS else ">="
+                line = f"- **{threshold['metric_name']}:** {op} {threshold['minimum_value']}"
+                if threshold.get("recommended_value") is not None:
+                    line += f" (recommended {op} {threshold['recommended_value']})"
+                line += f" [{unit}]"
+                if threshold.get("description"):
+                    line += f" - {threshold['description']}"
+                lines.append(line)
             if declaration.get("justification"):
                 lines.append("")
                 lines.append(f"**Justification:** {declaration['justification']}")

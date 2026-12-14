@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
 
 from agentmesh.governance.annex_iv import TechnicalDocumentationExporter
+from agentmesh.governance.compliance import ComplianceFramework, ComplianceReport
 from agentmesh.governance.eu_ai_act import AgentRiskProfile, EUAIActRiskClassifier
 from agentmesh.governance.evidence_pipeline import EvidencePipeline
 
@@ -33,7 +35,7 @@ _DECLARATION = {
 def _profile() -> AgentRiskProfile:
     return AgentRiskProfile(
         name="Acme Agent",
-        domain="employment",
+        domain="employment_recruitment",
         capabilities=["resume_screening"],
         involves_profiling=True,
     )
@@ -53,8 +55,38 @@ class TestExporterRiskClassification:
         section = doc.sections[0]
         assert "### Risk Classification (EU AI Act Art. 6)" in section.content
         assert f"**Risk level:** {result.risk_level.value}" in section.content
+        assert result.risk_level.value == "high"
         assert "EUAIActRiskClassifier" in section.source_artifacts
-        assert doc.metadata["risk_level"] == result.risk_level.value
+        assert doc.metadata["risk_level"] == "high"
+
+    def test_exemptions_applied(self) -> None:
+        profile = AgentRiskProfile(
+            name="Acme Agent",
+            domain="employment_recruitment",
+            exemption_tags=["narrow_procedural_task"],
+        )
+        result = EUAIActRiskClassifier().classify(profile)
+        assert result.exemptions_applied
+        exporter = _exporter()
+        exporter.add_risk_classification(result)
+        content = exporter.export().sections[0].content
+        assert "**Art. 6(3) exemptions applied:** narrow_procedural_task" in content
+
+    def test_profiling_override(self) -> None:
+        profile = AgentRiskProfile(
+            name="Acme Agent",
+            domain="employment_recruitment",
+            exemption_tags=["narrow_procedural_task"],
+            involves_profiling=True,
+        )
+        result = EUAIActRiskClassifier().classify(profile)
+        assert result.profiling_override
+        exporter = _exporter()
+        exporter.add_risk_classification(result)
+        content = exporter.export().sections[0].content
+        assert "**Profiling override:**" in content
+        # Blank line keeps the bold line out of the preceding list item.
+        assert "\n\n**Profiling override:**" in content
 
     def test_absent_by_default(self) -> None:
         doc = _exporter().export()
@@ -71,7 +103,7 @@ class TestExporterAccuracyDeclaration:
 
         section = doc.sections[4]
         assert "### Declared Accuracy Levels (Art. 15(1))" in section.content
-        assert "**task_success_rate:** minimum 0.95, recommended 0.99 (ratio)" in section.content
+        assert "**task_success_rate:** >= 0.95 (recommended >= 0.99) [ratio]" in section.content
         assert "Derived from pilot evaluation." in section.content
         assert "AccuracyDeclaration" in section.source_artifacts
         assert doc.metadata["accuracy_thresholds_count"] == 1
@@ -102,10 +134,70 @@ class TestExporterAccuracyDeclaration:
         assert "Accuracy metrics and levels declared per Article 15" not in declared
         assert "Robustness testing results" in declared
 
-    @pytest.mark.parametrize("thresholds", ["x", [1], {"a": 1}])
+    @pytest.mark.parametrize("thresholds", ["x", [1], {"a": 1}, [], None])
     def test_invalid_thresholds(self, thresholds: object) -> None:
         with pytest.raises(ValueError, match="declared_thresholds"):
             _exporter().add_accuracy_declaration({"declared_thresholds": thresholds})
+
+    def test_empty_declaration_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            _exporter().add_accuracy_declaration({})
+
+    def test_missing_required_threshold_fields(self) -> None:
+        with pytest.raises(ValueError, match="metric name and a minimum"):
+            _exporter().add_accuracy_declaration({"declared_thresholds": [{"unit": "ratio"}]})
+
+    def test_non_mapping_rejected(self) -> None:
+        with pytest.raises(TypeError):
+            _exporter().add_accuracy_declaration("nope")  # type: ignore[arg-type]
+
+    def test_compliance_section_keys_accepted(self) -> None:
+        exporter = _exporter()
+        exporter.add_accuracy_declaration(
+            {
+                "risk_tier": "high",
+                "declared_thresholds": [
+                    {"metric": "tool_call_accuracy", "minimum": 0.95, "recommended": 0.99}
+                ],
+            }
+        )
+        content = exporter.export().sections[4].content
+        assert "**tool_call_accuracy:** >= 0.95 (recommended >= 0.99)" in content
+        assert "None" not in content
+
+    def test_inverse_metric_rendered_as_upper_bound(self) -> None:
+        exporter = _exporter()
+        exporter.add_accuracy_declaration(
+            {
+                "declared_thresholds": [
+                    {
+                        "metric_name": "hallucination_rate",
+                        "minimum_value": 0.05,
+                        "recommended_value": 0.02,
+                        "unit": "rate",
+                    }
+                ]
+            }
+        )
+        content = exporter.export().sections[4].content
+        assert "**hallucination_rate:** <= 0.05 (recommended <= 0.02) [rate]" in content
+
+    def test_enum_risk_tier_rendered_as_value(self) -> None:
+        from enum import Enum
+
+        class Tier(str, Enum):
+            HIGH = "high"
+
+        exporter = _exporter()
+        exporter.add_accuracy_declaration({**_DECLARATION, "risk_tier": Tier.HIGH})
+        assert "**Risk tier:** high" in exporter.export().sections[4].content
+
+    def test_caller_mutation_does_not_leak(self) -> None:
+        declaration = json.loads(json.dumps(_DECLARATION))
+        exporter = _exporter()
+        exporter.add_accuracy_declaration(declaration)
+        declaration["declared_thresholds"][0]["metric_name"] = "changed"
+        assert "changed" not in exporter.export().sections[4].content
 
 
 class TestPipelineDigests:
@@ -156,6 +248,35 @@ class TestPipelineDigests:
         second = run()
         assert len(first["sha256"]) == 64
         assert first["sha256"] != second["sha256"]
+
+    def test_compliance_report_digest(self, tmp_path: Path) -> None:
+        report = ComplianceReport(
+            report_id="report_test001",
+            framework=ComplianceFramework.EU_AI_ACT,
+            period_start=datetime(2026, 1, 1, tzinfo=UTC),
+            period_end=datetime(2026, 3, 31, tzinfo=UTC),
+            total_controls=10,
+            controls_met=8,
+            controls_failed=2,
+            compliance_score=80.0,
+        )
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        path = reports / "eu.json"
+        path.write_text(report.model_dump_json(), encoding="utf-8")
+
+        result = EvidencePipeline(
+            system_name="Acme", provider="Acme", compliance_reports_dir=reports
+        ).run()
+        source = next(s for s in result.sources if s.source_type == "compliance_report")
+        assert source.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def test_audit_log_digest_covers_whole_file(self, tmp_path: Path) -> None:
+        path = tmp_path / "audit.jsonl"
+        path.write_bytes(b'{"not": "an entry"}\n\n  \n')
+        result = EvidencePipeline(system_name="Acme", provider="Acme", audit_log_path=path).run()
+        source = next(s for s in result.sources if s.source_type == "audit_log")
+        assert source.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 class TestPipelineRiskAndAccuracy:
