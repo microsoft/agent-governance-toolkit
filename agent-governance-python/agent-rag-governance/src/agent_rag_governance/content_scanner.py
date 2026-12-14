@@ -107,14 +107,21 @@ _PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         #   Mastercard      2221-2720 followed by 12 digits (2-series)
         #   Amex            34 or 37 followed by 13 digits
         #   Discover        6011 or 65xx followed by 12 digits
+        # Cards are usually written in groups, so the 16-digit forms accept
+        # an optional space or dash after each group of four (4-4-4-4) and
+        # Amex accepts its 4-6-5 grouping. Use ``(?<![A-Za-z0-9])`` /
+        # ``(?![A-Za-z0-9])`` anchors rather than ``\b`` so a card number
+        # glued to ``_`` is still detected, as for the SSN pattern above.
         re.compile(
-            r"\b(?:"
-            r"4[0-9]{12}(?:[0-9]{3})?"
-            r"|5[1-5][0-9]{14}"
-            r"|2(?:2(?:2[1-9]|[3-9][0-9])|[3-6][0-9]{2}|7(?:[01][0-9]|20))[0-9]{12}"
-            r"|3[47][0-9]{13}"
-            r"|6(?:011|5[0-9]{2})[0-9]{12}"
-            r")\b"
+            r"(?<![A-Za-z0-9])(?:"
+            r"(?:4[0-9]{3}"
+            r"|5[1-5][0-9]{2}"
+            r"|2(?:2(?:2[1-9]|[3-9][0-9])|[3-6][0-9]{2}|7(?:[01][0-9]|20))"
+            r"|6(?:011|5[0-9]{2})"
+            r")(?:[ -]?[0-9]{4}){3}"
+            r"|4[0-9]{12}"
+            r"|3[47][0-9]{2}[ -]?[0-9]{6}[ -]?[0-9]{5}"
+            r")(?![A-Za-z0-9])"
         ),
         "credit card number",
     ),

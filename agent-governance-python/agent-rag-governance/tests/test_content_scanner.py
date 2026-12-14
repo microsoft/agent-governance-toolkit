@@ -313,3 +313,49 @@ class TestContextCuedSSN:
     def test_cued_bare_ssn_passes_without_pii_policy(self):
         result = ContentScanner(["block_injections"]).scan(["SSN: 745102386"])[0]
         assert result.blocked is False
+
+
+class TestCreditCardForms:
+    """Regression: the credit-card pattern matched only an unbroken digit
+    run with ``\\b`` anchors, so the way cards are usually written (groups
+    split by spaces or dashes) and card numbers glued to ``_`` passed the
+    scanner."""
+
+    def setup_method(self):
+        self.scanner = ContentScanner(["block_pii"])
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Card on file: 4111 1111 1111 1111",
+            "Card on file: 4111-1111-1111-1111",
+            "Card on file: 5555 5555 5555 4444",
+            "Card on file: 2221-0000-0000-0009",
+            "Card on file: 6011 1111 1111 1117",
+            "Card on file: 3782 822463 10005",
+            "Card on file: 3782-822463-10005",
+            "card_4111111111111111",
+            "card=4111111111111111_old",
+            "Card on file: ４１１１ １１１１ １１１１ １１１１",
+        ],
+    )
+    def test_grouped_or_underscore_card_blocked(self, text):
+        result = self.scanner.scan([text])[0]
+        assert result.blocked is True
+        assert result.category == "pii"
+        assert result.pattern_matched == "credit card number"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Order 1234 5678 9012 3456",
+            "Amounts: 4111 1111 1111",
+            "Room 4111 floor 1111",
+            "ref4111111111111111",
+            "4111111111111111x",
+            "41111111111111111",
+        ],
+    )
+    def test_non_card_digit_groups_pass(self, text):
+        result = self.scanner.scan([text])[0]
+        assert result.blocked is False, f"Should not block: {text}"

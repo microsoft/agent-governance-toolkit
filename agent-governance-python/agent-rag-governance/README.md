@@ -87,6 +87,8 @@ RAGPolicy(
 
 With `block_pii`, SSNs with dash, space, or dot separators are blocked. Bare nine-digit SSNs are blocked only when an explicit cue such as `SSN:` or `social security number` immediately precedes them; unrelated nine-digit IDs are not treated as SSNs.
 
+Credit card numbers are blocked as an unbroken digit run or written in groups separated by spaces or dashes (`4111 1111 1111 1111`, and `3782 822463 10005` for Amex). The issuer prefix and length must match Visa, Mastercard, Amex or Discover; there is no Luhn check.
+
 The `agent-os` gateway and adapter detectors do not yet recognize cued bare SSNs (see #3592), so this RAG check does not imply parity across all three detectors.
 
 ## Audit Log Format
