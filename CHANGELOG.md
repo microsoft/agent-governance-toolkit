@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **agent-mesh: Annex IV exporter and evidence pipeline record the risk classification, the Art. 15(1) accuracy declaration and SHA-256 digests.** `TechnicalDocumentationExporter` gains `add_risk_classification()` (Section 1) and `add_accuracy_declaration()` (Section 5, accepts the `agent-sre` `AccuracyDeclaration` model or a mapping). `EvidencePipeline` accepts optional `risk_profile` and `accuracy_declaration`, warns when they are missing, and every evidence source in the manifest now carries a `sha256` computed over the exact bytes that were parsed. The change is additive; existing callers see only the new warnings and the new `sha256` key.
+
 ### Changed
 - **policy-engine: `AgentControl::new(runtime)` is removed and `with_telemetry` returns `Result` (#3941).** A Rust `AgentControl` is built from a manifest only, so every control keeps the limits and dispatchers it was built with: transforms are revalidated against the configured limits, an installed telemetry sink receives events, and the `system_prompt_file` check cannot be bypassed. `with_perf_telemetry_level` is added. The Rust SDK and integration crates move to 0.4.0-beta.1. See BREAKING_CHANGES.md for the rewrites.
 - **Removed the "Public Preview" label from documentation, package metadata, docstrings and comments.** The label names a product release stage that does not apply to an MIT open-source project; semver and BREAKING_CHANGES.md say how API changes are handled. The roadmap's current-release line now reads v5.0.0. A new gate, `scripts/ci/check_no_public_preview.sh`, fails if the phrase returns outside the dated release history (#4373).

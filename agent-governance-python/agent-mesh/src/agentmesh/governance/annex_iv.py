@@ -14,6 +14,7 @@ References:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -21,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from .audit import AuditEntry
 from .compliance import ComplianceFramework, ComplianceReport
+from .eu_ai_act import ClassificationResult
 from .policy import Policy
 
 # ---------------------------------------------------------------------------
@@ -115,6 +117,8 @@ class TechnicalDocumentationExporter:
         self._policies: list[Policy] = []
         self._audit_entries: list[AuditEntry] = []
         self._slo_data: dict[str, Any] = {}
+        self._risk_classification: ClassificationResult | None = None
+        self._accuracy_declaration: dict[str, Any] | None = None
 
     # ----- data ingestion -----
 
@@ -150,6 +154,39 @@ class TechnicalDocumentationExporter:
         """
         self._slo_data.update(data)
 
+    def add_risk_classification(self, result: ClassificationResult) -> None:
+        """Add the EU AI Act risk classification of the system.
+
+        Args:
+            result: The ``ClassificationResult`` returned by
+                ``EUAIActRiskClassifier.classify``.
+        """
+        self._risk_classification = result
+
+    def add_accuracy_declaration(self, declaration: Mapping[str, Any] | BaseModel) -> None:
+        """Add the accuracy levels declared per Article 15(1).
+
+        Accepts the ``AccuracyDeclaration`` model from ``agent-sre`` or a
+        mapping with the same fields (``risk_tier``, ``declared_thresholds``,
+        ``justification``), so this package takes no dependency on
+        ``agent-sre``.
+
+        Args:
+            declaration: The accuracy declaration as a pydantic model or mapping.
+
+        Raises:
+            ValueError: If ``declared_thresholds`` is not a list of mappings.
+        """
+        data = (
+            dict(declaration)
+            if isinstance(declaration, Mapping)
+            else declaration.model_dump(mode="json")
+        )
+        thresholds = data.get("declared_thresholds", [])
+        if not isinstance(thresholds, list) or not all(isinstance(t, Mapping) for t in thresholds):
+            raise ValueError("declared_thresholds must be a list of mappings")
+        self._accuracy_declaration = data
+
     # ----- export -----
 
     def export(self) -> AnnexIVDocument:
@@ -166,16 +203,23 @@ class TechnicalDocumentationExporter:
             self._build_section_4(),
             self._build_section_5(),
         ]
+        metadata: dict[str, Any] = {
+            "system_version": self._system_version,
+            "compliance_reports_count": len(self._compliance_reports),
+            "policies_count": len(self._policies),
+            "audit_entries_count": len(self._audit_entries),
+        }
+        if self._risk_classification is not None:
+            metadata["risk_level"] = self._risk_classification.risk_level.value
+        if self._accuracy_declaration is not None:
+            metadata["accuracy_thresholds_count"] = len(
+                self._accuracy_declaration.get("declared_thresholds", [])
+            )
         return AnnexIVDocument(
             system_name=self._system_name,
             provider=self._provider,
             sections=sections,
-            metadata={
-                "system_version": self._system_version,
-                "compliance_reports_count": len(self._compliance_reports),
-                "policies_count": len(self._policies),
-                "audit_entries_count": len(self._audit_entries),
-            },
+            metadata=metadata,
         )
 
     # ----- section builders -----
@@ -207,6 +251,20 @@ class TechnicalDocumentationExporter:
             if latest.controls_unassessed is not None:
                 lines.append(f"**Controls not assessed:** {latest.controls_unassessed}")
             sources.append("ComplianceReport")
+
+        if self._risk_classification is not None:
+            rc = self._risk_classification
+            lines.append("")
+            lines.append("### Risk Classification (EU AI Act Art. 6)")
+            lines.append("")
+            lines.append(f"**Risk level:** {rc.risk_level.value}")
+            for trigger in rc.triggers:
+                lines.append(f"- {trigger}")
+            if rc.exemptions_applied:
+                lines.append(f"**Art. 6(3) exemptions applied:** {', '.join(rc.exemptions_applied)}")
+            if rc.profiling_override:
+                lines.append("**Profiling override:** Art. 6(3) exemptions do not apply")
+            sources.append("EUAIActRiskClassifier")
 
         placeholder = ""
         if not self._system_description:
@@ -403,6 +461,26 @@ class TechnicalDocumentationExporter:
         lines: list[str] = []
         sources: list[str] = []
 
+        # Accuracy levels declared per Article 15(1)
+        declaration = self._accuracy_declaration
+        if declaration is not None:
+            lines.append("### Declared Accuracy Levels (Art. 15(1))")
+            lines.append("")
+            if declaration.get("risk_tier"):
+                lines.append(f"**Risk tier:** {declaration['risk_tier']}")
+            for threshold in declaration.get("declared_thresholds", []):
+                lines.append(
+                    f"- **{threshold.get('metric_name')}:** "
+                    f"minimum {threshold.get('minimum_value')}, "
+                    f"recommended {threshold.get('recommended_value')} "
+                    f"({threshold.get('unit', 'ratio')})"
+                )
+            if declaration.get("justification"):
+                lines.append("")
+                lines.append(f"**Justification:** {declaration['justification']}")
+            lines.append("")
+            sources.append("AccuracyDeclaration")
+
         # SLI metrics relevant to accuracy
         accuracy_keys = [
             k
@@ -440,14 +518,14 @@ class TechnicalDocumentationExporter:
             lines.append("")
             sources.append("AuditLog")
 
-        placeholder = (
-            f"{_PLACEHOLDER}\n"
-            "Provide:\n"
-            "- Accuracy metrics and levels declared per Article 15\n"
-            "- Robustness testing results (adversarial, edge cases)\n"
-            "- Cybersecurity measures and penetration testing results\n"
-            "- Bias testing methodology and outcomes"
-        )
+        todo = [
+            "- Robustness testing results (adversarial, edge cases)",
+            "- Cybersecurity measures and penetration testing results",
+            "- Bias testing methodology and outcomes",
+        ]
+        if declaration is None:
+            todo.insert(0, "- Accuracy metrics and levels declared per Article 15")
+        placeholder = f"{_PLACEHOLDER}\nProvide:\n" + "\n".join(todo)
 
         return AnnexIVSection(
             number="5",
