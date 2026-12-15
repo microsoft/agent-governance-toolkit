@@ -109,7 +109,7 @@ class PolicyDecisionRecord:
 
 @dataclass
 class ApprovalRequest:
-        """A pending approval request bound to one action digest.
+    """A pending approval request bound to one action digest.
 
     ``target_tool_name`` and ``target_tool_schema_version`` identify the tool
     the binding commits to, so an approver sees what will run rather than
