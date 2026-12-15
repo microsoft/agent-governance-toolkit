@@ -1372,3 +1372,8 @@ deadbeefdeadbeef
 gaierror
 getaddrinfo
 sockaddr
+bigram
+bigrams
+imul
+multiset
+multisets

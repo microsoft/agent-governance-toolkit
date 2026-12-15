@@ -365,10 +365,25 @@ export class ContextPoisoningDetector {
    *
    * Entries are first grouped by exact content (after trim + lowercase), then
    * those groups are merged into clusters when their contents are at least
-   * similarityThreshold similar (Sorensen-Dice coefficient over character
-   * bigrams), using single-linkage union-find. Each cluster of 3+ entries
-   * yields one finding. A threshold of 1 keeps the original exact-match
-   * behaviour.
+   * similarityThreshold similar. Similarity is the Dice coefficient over word
+   * shingles (pairs of consecutive words), which keeps word order, so long
+   * unrelated data such as random digits or hex does not score as similar the
+   * way unordered character bigrams do.
+   *
+   * Each distinct content joins the first existing cluster whose
+   * representative (the first content placed in that cluster) it is similar
+   * to, or starts a new cluster. This avoids single-linkage chaining, where a
+   * run of entries that are each similar to the next ends up in one cluster
+   * although the first and last are not similar.
+   *
+   * The comparison work is bounded: only the first MAX_SIMILARITY_CHARS
+   * characters of each content are compared, shingles are counted once per
+   * distinct content, a content is not compared with a representative when
+   * their shingle counts make the threshold unreachable, and at most
+   * MAX_SIMILARITY_CONTENTS distinct contents take part in the near-duplicate
+   * pass. Contents beyond that cap are still grouped by exact content. Each
+   * cluster of 3+ entries yields one finding. A threshold of 1 keeps the
+   * original exact-match behaviour.
    */
   private checkRepetition(entries: ContextEntry[]): PoisoningFinding[] {
     const findings: PoisoningFinding[] = [];
@@ -386,43 +401,47 @@ export class ContextPoisoningDetector {
 
     const threshold = this.resolveSimilarityThreshold();
     const contents = [...contentCounts.keys()];
-    const parent = contents.map((_, i) => i);
-    const find = (i: number): number => {
-      while (parent[i] !== i) {
-        parent[i] = parent[parent[i]];
-        i = parent[i];
-      }
-      return i;
-    };
+    // Cluster id of each distinct content; contents start in their own cluster.
+    const clusterOf = contents.map((_, i) => i);
 
-    // A threshold of 1 means exact matches only, so skip the pairwise pass.
+    // A threshold of 1 means exact matches only, so skip the near-duplicate pass.
     if (threshold < 1) {
-      // Count bigrams once per distinct content rather than once per pair.
-      const bigrams = contents.map((c) => ContextPoisoningDetector.countBigrams(c));
-      for (let i = 0; i < contents.length; i++) {
-        for (let j = i + 1; j < contents.length; j++) {
-          const ri = find(i);
-          const rj = find(j);
-          if (ri === rj) continue;
-          const similarity = ContextPoisoningDetector.bigramDiceSimilarity(
-            contents[i],
-            contents[j],
-            bigrams[i],
-            bigrams[j],
+      const limit = Math.min(contents.length, ContextPoisoningDetector.MAX_SIMILARITY_CONTENTS);
+      const compared = contents
+        .slice(0, limit)
+        .map((c) => c.slice(0, ContextPoisoningDetector.MAX_SIMILARITY_CHARS));
+      const shingles = compared.map((c) => ContextPoisoningDetector.countWordShingles(c));
+      const representatives: number[] = [];
+
+      for (let i = 0; i < limit; i++) {
+        let joined = -1;
+        for (const rep of representatives) {
+          const similarity = ContextPoisoningDetector.nearDuplicateSimilarity(
+            compared[i],
+            compared[rep],
+            shingles[i],
+            shingles[rep],
+            threshold,
           );
           if (similarity >= threshold) {
-            parent[rj] = ri;
+            joined = rep;
+            break;
           }
+        }
+        if (joined === -1) {
+          representatives.push(i);
+        } else {
+          clusterOf[i] = joined;
         }
       }
     }
 
     const clusters = new Map<number, ContextEntry[]>();
     contents.forEach((content, i) => {
-      const root = find(i);
-      const members = clusters.get(root) ?? [];
+      const id = clusterOf[i];
+      const members = clusters.get(id) ?? [];
       members.push(...contentCounts.get(content)!);
-      clusters.set(root, members);
+      clusters.set(id, members);
     });
 
     const position = new Map<ContextEntry, number>();
@@ -465,30 +484,103 @@ export class ContextPoisoningDetector {
       : DEFAULT_CONFIG.similarityThreshold;
   }
 
+  /** Characters of each normalised content compared for near-duplicates. */
+  private static readonly MAX_SIMILARITY_CHARS = 1024;
+
+  /** Distinct contents per session that take part in near-duplicate comparison. */
+  private static readonly MAX_SIMILARITY_CONTENTS = 200;
+
+  /** Words per shingle. */
+  private static readonly SHINGLE_WORDS = 2;
+
+  private static readonly WORD_PATTERN = /[\p{L}\p{N}]+/gu;
+
   /**
-   * Sorensen-Dice similarity over character bigrams (counting duplicates):
-   * 2 * |common bigrams| / (|bigrams(a)| + |bigrams(b)|). Linear in the input
-   * length, so pairwise comparison over a full session stays cheap. Inputs are
-   * already normalised (trim + lowercase). Identical strings score 1.
+   * Count word shingles of an already truncated, normalised content. Words are
+   * runs of letters or digits, so punctuation and whitespace do not count. A
+   * content with fewer words than a shingle yields its words joined as one
+   * shingle, and a content without words yields none. Linear in the length.
    */
-  private static bigramDiceSimilarity(
-    a: string,
-    b: string,
-    bigramsA: Map<string, number>,
-    bigramsB: Map<string, number>,
-  ): number {
-    if (a === b) return 1;
-    if (a.length < 2 || b.length < 2) return 0;
-    const [small, large] = bigramsA.size < bigramsB.size ? [bigramsA, bigramsB] : [bigramsB, bigramsA];
-    let common = 0;
-    for (const [bigram, count] of small) {
-      const other = large.get(bigram);
-      if (other !== undefined) common += Math.min(count, other);
+  private static countWordShingles(compared: string): Map<string, number> {
+    const words = compared.match(ContextPoisoningDetector.WORD_PATTERN) ?? [];
+    const k = ContextPoisoningDetector.SHINGLE_WORDS;
+    const counts = new Map<string, number>();
+    if (words.length === 0) return counts;
+    if (words.length < k) {
+      counts.set(words.join(' '), 1);
+      return counts;
     }
-    return (2 * common) / (a.length - 1 + b.length - 1);
+    for (let i = 0; i + k <= words.length; i++) {
+      const shingle = words.slice(i, i + k).join(' ');
+      counts.set(shingle, (counts.get(shingle) ?? 0) + 1);
+    }
+    return counts;
   }
 
-  private static countBigrams(text: string): Map<string, number> {
+  private static countTotal(counts: Map<string, number>): number {
+    let total = 0;
+    for (const count of counts.values()) total += count;
+    return total;
+  }
+
+  /** Dice coefficient 2 * common / (na + nb) over two multisets. */
+  private static diceCoefficient(
+    a: Map<string, number>,
+    b: Map<string, number>,
+    na: number,
+    nb: number,
+  ): number {
+    const [small, large] = a.size < b.size ? [a, b] : [b, a];
+    let common = 0;
+    for (const [key, count] of small) {
+      const other = large.get(key);
+      if (other !== undefined) common += Math.min(count, other);
+    }
+    return (2 * common) / (na + nb);
+  }
+
+  /**
+   * Similarity of two distinct, already truncated contents in [0, 1].
+   *
+   * Normally the Dice coefficient over word shingles, which keeps word order.
+   * Ignoring punctuation and whitespace means two contents with the same words
+   * score 1 even when they differ in punctuation, so when the shingle score is
+   * 1 the character bigram Dice coefficient of the compared text is used
+   * instead (as in the first version of this change). Punctuation-only
+   * variants such as "...instructions!" and "...instructions!!!" then score
+   * just below 1 rather than 1, as before.
+   *
+   * Returns 0 when either side has no shingles, and when the counts alone
+   * rule out the threshold: a Dice score cannot exceed
+   * 2 * min(na, nb) / (na + nb).
+   */
+  private static nearDuplicateSimilarity(
+    a: string,
+    b: string,
+    shinglesA: Map<string, number>,
+    shinglesB: Map<string, number>,
+    threshold: number,
+  ): number {
+    const na = ContextPoisoningDetector.countTotal(shinglesA);
+    const nb = ContextPoisoningDetector.countTotal(shinglesB);
+    if (na === 0 || nb === 0) return 0;
+    if ((2 * Math.min(na, nb)) / (na + nb) < threshold) return 0;
+
+    const shingleScore = ContextPoisoningDetector.diceCoefficient(shinglesA, shinglesB, na, nb);
+    if (shingleScore < 1) return shingleScore;
+
+    if (a.length < 2 || b.length < 2) return 0;
+    const bigramsA = ContextPoisoningDetector.countCharacterBigrams(a);
+    const bigramsB = ContextPoisoningDetector.countCharacterBigrams(b);
+    return ContextPoisoningDetector.diceCoefficient(
+      bigramsA,
+      bigramsB,
+      a.length - 1,
+      b.length - 1,
+    );
+  }
+
+  private static countCharacterBigrams(text: string): Map<string, number> {
     const counts = new Map<string, number>();
     for (let i = 0; i < text.length - 1; i++) {
       const bigram = text.substring(i, i + 2);
