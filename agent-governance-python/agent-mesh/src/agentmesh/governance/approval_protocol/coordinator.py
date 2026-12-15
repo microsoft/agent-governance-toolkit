@@ -155,7 +155,7 @@ class ApprovalCoordinator:
         include_action_preview: bool = False,
         fail_closed_on_timeout: bool = True,
     ) -> tuple[PolicyDecisionRecord, ApprovalRequest]:
-                """Open a durable approval request for a ``require_approval`` decision.
+        """Open a durable approval request for a ``require_approval`` decision.
 
         The request always carries the binding's tool name and tool schema
         version, so an approver can see which tool will run (issue #4363).
