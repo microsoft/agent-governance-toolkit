@@ -197,33 +197,32 @@ class PluginInstaller:
         staging = Path(tempfile.mkdtemp(prefix=".plugin-install-", dir=self._plugins_dir))
         candidate = staging / "candidate"
         previous = staging / "previous"
-        preserve_backup = False
+        installed = False
         try:
             candidate.mkdir()
             self._fetch_artifact(manifest, candidate, verify=verify)
             self._write_manifest_and_scan(manifest, candidate)
 
-            if dest.exists():
-                os.replace(dest, previous)
             try:
+                if dest.exists():
+                    os.replace(dest, previous)
                 os.replace(candidate, dest)
-            except BaseException:
-                if previous.exists():
-                    preserve_backup = True
+                installed = True
+            except BaseException as exc:
+                if previous.exists() and not dest.exists():
                     try:
                         os.replace(previous, dest)
-                    except OSError as exc:
-                        # Do not remove the only remaining copy if the
-                        # filesystem also prevents automatic restoration.
-                        preserve_backup = True
+                    except OSError as restore_error:
                         raise MarketplaceError(
                             f"Could not restore {manifest.name}; previous installation "
                             f"preserved at {previous}"
-                        ) from exc
-                    preserve_backup = False
+                        ) from restore_error
+                if isinstance(exc, OSError):
+                    raise MarketplaceError(f"Could not install {manifest.name}: {exc}") from exc
                 raise
         finally:
-            if not preserve_backup:
+            # Never clean up the only copy if restoration failed or was interrupted.
+            if installed or not previous.exists():
                 try:
                     shutil.rmtree(staging)
                 except OSError as exc:

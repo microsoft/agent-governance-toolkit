@@ -593,9 +593,10 @@ class TestUpgradePreservesInstalledVersion:
                 return replace(source, target)
 
             monkeypatch.setattr(os, "replace", fail_candidate_replace)
-            with pytest.raises(OSError, match="simulated directory replacement"):
+            with pytest.raises(MarketplaceError, match="Could not install test-plugin") as error:
                 installer.install("test-plugin", "2.0.0")
 
+            assert isinstance(error.value.__cause__, OSError)
             assert self._snapshot(dest) == before
             assert installer.list_installed()[0].version == "1.0.0"
             assert sorted(path.name for path in dest.parent.iterdir()) == ["test-plugin"]
@@ -631,7 +632,48 @@ class TestUpgradePreservesInstalledVersion:
             backups = list(dest.parent.glob(".plugin-install-*/previous"))
             assert len(backups) == 1
             assert self._snapshot(backups[0]) == before
+            assert installer.list_installed() == []
         finally:
             for server in servers:
                 server.shutdown()
                 server.server_close()
+
+    def test_interrupt_after_backup_restores_old_plugin(self, tmp_path, monkeypatch):
+        import os
+
+        installer, registry, signer = _setup(tmp_path)
+        payload = _make_zip({"plugin.py": b"pass"})
+        server, url = _serve_bytes(payload)
+        try:
+            for version in ("1.0.0", "2.0.0"):
+                self._register_version(registry, signer, version, url, payload)
+            dest = installer.install("test-plugin", "1.0.0")
+            before = self._snapshot(dest)
+            replace = os.replace
+
+            def interrupt_after_backup(source, target):
+                replace(source, target)
+                if Path(source) == dest and Path(target).name == "previous":
+                    raise KeyboardInterrupt
+
+            monkeypatch.setattr(os, "replace", interrupt_after_backup)
+            with pytest.raises(KeyboardInterrupt):
+                installer.install("test-plugin", "2.0.0")
+            assert self._snapshot(dest) == before
+            assert list(dest.parent.iterdir()) == [dest]
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_failed_first_install_cleans_staging(self, tmp_path):
+        installer, registry, signer = _setup(tmp_path)
+        payload = _make_zip({"plugin.py": b"pass"})
+        server, url = _serve_bytes(payload)
+        try:
+            self._register_version(registry, signer, "1.0.0", url, b"different bytes")
+            with pytest.raises(MarketplaceError, match="SHA-256|hash|digest"):
+                installer.install("test-plugin")
+            assert list((tmp_path / "plugins").iterdir()) == []
+        finally:
+            server.shutdown()
+            server.server_close()
