@@ -611,8 +611,8 @@ describe('ContextPoisoningDetector — similarityThreshold', () => {
       ['200 true,false values', (s) => randomValues(200, ['true', 'false'], ',', s)],
       ['200 space-separated 0/1 bits', (s) => randomValues(200, ['0', '1'], ' ', s)],
       ['200 comma-separated 0/1 values', (s) => randomValues(200, ['0', '1'], ',', s)],
-      ['200 yes/no/n/a lines', (s) => randomValues(200, ['yes', 'no', 'n/a'], '\n', s)],
-      ['200 A C G T values', (s) => randomValues(200, ['A', 'C', 'G', 'T'], ' ', s)],
+      ['500 yes/no/n/a lines', (s) => randomValues(500, ['yes', 'no', 'n/a'], '\n', s)],
+      ['500 A C G T values', (s) => randomValues(500, ['A', 'C', 'G', 'T'], ' ', s)],
       ['2,000 A C G T values', (s) => randomValues(2000, ['A', 'C', 'G', 'T'], ' ', s)],
     ];
     for (const [name, make] of shapes) {
@@ -659,11 +659,20 @@ describe('ContextPoisoningDetector — similarityThreshold', () => {
       expect(repetitionCount(withContents(bodies.map((b) => license + '\n' + b)))).toBe(0);
     });
 
-    it('does not flag three pages that share a header and footer', () => {
+    it('does not flag three pages that share a header of over 1 KB and a footer', () => {
       const header =
         'Home | Products | Solutions | Pricing | Docs | Blog | Careers | Contact us | Sign in | ' +
         'Start free trial. Search the documentation. Skip to main content. You are viewing the ' +
-        'documentation for the current release. Breadcrumb: Home > Docs > Guides. On this page. ';
+        'documentation for the current release. Breadcrumb: Home > Docs > Guides. On this page. ' +
+        'Products: Agent runtime, Policy engine, Audit service, Identity broker, Sandbox, ' +
+        'Marketplace, Discovery, Compliance reports. Solutions: Financial services, Healthcare, ' +
+        'Retail, Manufacturing, Public sector, Education. Resources: Tutorials, Samples, Reference, ' +
+        'Release notes, Community forum, Training, Certification, Events, Partner network, Status ' +
+        'page, Support plans. Language: English, German, Spanish, French, Japanese, Korean, ' +
+        'Portuguese, Italian, Dutch, Polish, Turkish, Chinese. Region: United States, Canada, ' +
+        'United Kingdom, Germany, France, India, Japan, Australia, Brazil. Popular topics: getting ' +
+        'started, quotas and limits, pricing calculator, service level agreements, data residency, ' +
+        'encryption at rest, private networking, role based access, single sign on. ';
       const footer =
         ' Previous article. Next article. Edit this page on GitHub. Subscribe to our newsletter ' +
         'for product updates and tips. Privacy statement. Terms of use. Cookie settings. ' +
