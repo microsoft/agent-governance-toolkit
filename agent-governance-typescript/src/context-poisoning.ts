@@ -67,6 +67,26 @@ const DEFAULT_PATTERNS: PoisoningPattern[] = [
   },
 ];
 
+/** Per-scan cache of interned separators for the punctuation tie-break. */
+interface SeparatorCache {
+  ids: Map<string, number>;
+  texts: string[];
+  gaps: Map<number, Int32Array>;
+  histograms: Map<number, { ids: Int32Array; counts: Int32Array }>;
+  budget: number;
+}
+
+/** Fixed-size comparison profile of one distinct content (see checkRepetition). */
+interface SimilarityProfile {
+  sketch: Uint32Array;
+  distinct: number;
+  head: Uint32Array;
+  tail: Uint32Array;
+  sequenceHash: number;
+  eligible: boolean;
+  words: string[];
+}
+
 const DEFAULT_CONFIG: Required<Omit<ContextPoisoningConfig, 'knownPatterns'>> = {
   maxContextSizeBytes: 100_000,
   maxEntriesPerSession: 200,
@@ -365,23 +385,17 @@ export class ContextPoisoningDetector {
    *
    * Entries are first grouped by exact content (after trim + lowercase), then
    * those groups are merged into clusters when their contents are at least
-   * similarityThreshold similar. Similarity is the Dice coefficient over word
-   * shingles (pairs of consecutive words), which keeps word order, so long
-   * unrelated data such as random digits or hex does not score as similar the
-   * way unordered character bigrams do.
+   * similarityThreshold similar. Each distinct content joins the first
+   * existing cluster whose representative (the first content placed in that
+   * cluster) it is similar to, or starts a new cluster, so a run of entries
+   * that are each similar to the next is not chained into one cluster.
    *
-   * Each distinct content joins the first existing cluster whose
-   * representative (the first content placed in that cluster) it is similar
-   * to, or starts a new cluster. This avoids single-linkage chaining, where a
-   * run of entries that are each similar to the next ends up in one cluster
-   * although the first and last are not similar.
-   *
-   * The comparison work is bounded: only the first MAX_SIMILARITY_CHARS
-   * characters of each content are compared, shingles are counted once per
-   * distinct content, a content is not compared with a representative when
-   * their shingle counts make the threshold unreachable, and at most
-   * MAX_SIMILARITY_CONTENTS distinct contents take part in the near-duplicate
-   * pass. Contents beyond that cap are still grouped by exact content. Each
+   * Similarity is computed from a fixed-size profile per distinct content (see
+   * buildSimilarityProfile and profileSimilarity), so one comparison costs the
+   * same whatever the content length, and at most MAX_SIMILARITY_CONTENTS
+   * distinct contents take part in the near-duplicate pass. Contents beyond
+   * that cap, and contents whose words repeat too much for a word-pair
+   * comparison to mean anything, are still grouped by exact content. Each
    * cluster of 3+ entries yields one finding. A threshold of 1 keeps the
    * original exact-match behaviour.
    */
@@ -407,21 +421,29 @@ export class ContextPoisoningDetector {
     // A threshold of 1 means exact matches only, so skip the near-duplicate pass.
     if (threshold < 1) {
       const limit = Math.min(contents.length, ContextPoisoningDetector.MAX_SIMILARITY_CONTENTS);
-      const compared = contents
+      const profiles = contents
         .slice(0, limit)
-        .map((c) => c.slice(0, ContextPoisoningDetector.MAX_SIMILARITY_CHARS));
-      const shingles = compared.map((c) => ContextPoisoningDetector.countWordShingles(c));
+        .map((c) => ContextPoisoningDetector.buildSimilarityProfile(c));
+      const separators: SeparatorCache = {
+        ids: new Map<string, number>(),
+        texts: [],
+        gaps: new Map<number, Int32Array>(),
+        histograms: new Map<number, { ids: Int32Array; counts: Int32Array }>(),
+        budget: ContextPoisoningDetector.MAX_SEPARATOR_STEPS_PER_SCAN,
+      };
       const representatives: number[] = [];
 
       for (let i = 0; i < limit; i++) {
+        if (!profiles[i].eligible) continue;
         let joined = -1;
         for (const rep of representatives) {
-          const similarity = ContextPoisoningDetector.nearDuplicateSimilarity(
-            compared[i],
-            compared[rep],
-            shingles[i],
-            shingles[rep],
+          const similarity = ContextPoisoningDetector.profileSimilarity(
+            contents,
+            profiles,
+            i,
+            rep,
             threshold,
+            separators,
           );
           if (similarity >= threshold) {
             joined = rep;
@@ -484,109 +506,310 @@ export class ContextPoisoningDetector {
       : DEFAULT_CONFIG.similarityThreshold;
   }
 
-  /** Characters of each normalised content compared for near-duplicates. */
-  private static readonly MAX_SIMILARITY_CHARS = 1024;
-
   /** Distinct contents per session that take part in near-duplicate comparison. */
   private static readonly MAX_SIMILARITY_CONTENTS = 200;
 
-  /** Words per shingle. */
-  private static readonly SHINGLE_WORDS = 2;
+  /** Shingle hashes kept in the whole-content sketch (bottom-k MinHash). */
+  private static readonly SKETCH_SIZE = 128;
+
+  /** Words in the head and tail windows compared on their own. */
+  private static readonly WINDOW_WORDS = 32;
+
+  /**
+   * A content takes part in the near-duplicate pass only if at least this
+   * fraction of its word pairs are distinct. Below it the vocabulary is too
+   * small for word pairs to tell unrelated contents apart (random true/false,
+   * 0/1 or A/C/G/T sequences).
+   */
+  private static readonly MIN_DISTINCT_SHINGLE_RATIO = 0.5;
+
+  /** Separator comparison steps, in total, that the punctuation tie-break may take per scan. */
+  private static readonly MAX_SEPARATOR_STEPS_PER_SCAN = 250_000;
 
   private static readonly WORD_PATTERN = /[\p{L}\p{N}]+/gu;
 
   /**
-   * Count word shingles of an already truncated, normalised content. Words are
-   * runs of letters or digits, so punctuation and whitespace do not count. A
-   * content with fewer words than a shingle yields its words joined as one
-   * shingle, and a content without words yields none. Linear in the length.
+   * Build the comparison profile of a normalised content. Words are runs of
+   * letters or digits, and shingles are pairs of consecutive words, hashed to
+   * 32 bits. The profile holds:
+   * - the SKETCH_SIZE smallest distinct shingle hashes of the whole content,
+   *   from which the Jaccard similarity of two contents' shingle sets is
+   *   estimated (exactly when both have at most SKETCH_SIZE shingles);
+   * - the distinct shingle hashes of the first and of the last WINDOW_WORDS
+   *   words, compared on their own so that contents sharing a long header but
+   *   ending differently (or sharing a footer but starting differently) are
+   *   not scored as similar;
+   * - a hash of the full word sequence, used to detect contents that differ
+   *   only in punctuation and spacing.
+   * Building it is linear in the content length.
    */
-  private static countWordShingles(compared: string): Map<string, number> {
-    const words = compared.match(ContextPoisoningDetector.WORD_PATTERN) ?? [];
-    const k = ContextPoisoningDetector.SHINGLE_WORDS;
-    const counts = new Map<string, number>();
-    if (words.length === 0) return counts;
-    if (words.length < k) {
-      counts.set(words.join(' '), 1);
-      return counts;
+  private static buildSimilarityProfile(content: string): SimilarityProfile {
+    const words = content.match(ContextPoisoningDetector.WORD_PATTERN) ?? [];
+    const n = words.length;
+    const wordHashes = new Uint32Array(n);
+    let sequenceHash = ContextPoisoningDetector.mixHashes(0x811c9dc5, n);
+    for (let i = 0; i < n; i++) {
+      wordHashes[i] = ContextPoisoningDetector.hashString(words[i]);
+      sequenceHash = ContextPoisoningDetector.mixHashes(sequenceHash, wordHashes[i]);
     }
-    for (let i = 0; i + k <= words.length; i++) {
-      const shingle = words.slice(i, i + k).join(' ');
-      counts.set(shingle, (counts.get(shingle) ?? 0) + 1);
-    }
-    return counts;
-  }
 
-  private static countTotal(counts: Map<string, number>): number {
-    let total = 0;
-    for (const count of counts.values()) total += count;
-    return total;
-  }
+    // Sorted, distinct shingle hashes of words[from..to).
+    const shingles = (from: number, to: number): Uint32Array => {
+      const count = to - from;
+      if (count <= 0) return new Uint32Array(0);
+      if (count === 1) return Uint32Array.of(ContextPoisoningDetector.mixHashes(wordHashes[from], 0));
+      const out = new Uint32Array(count - 1);
+      for (let i = from; i + 1 < to; i++) {
+        out[i - from] = ContextPoisoningDetector.mixHashes(wordHashes[i], wordHashes[i + 1]);
+      }
+      out.sort();
+      let unique = 1;
+      for (let i = 1; i < out.length; i++) {
+        if (out[i] !== out[unique - 1]) out[unique++] = out[i];
+      }
+      return out.subarray(0, unique);
+    };
 
-  /** Dice coefficient 2 * common / (na + nb) over two multisets. */
-  private static diceCoefficient(
-    a: Map<string, number>,
-    b: Map<string, number>,
-    na: number,
-    nb: number,
-  ): number {
-    const [small, large] = a.size < b.size ? [a, b] : [b, a];
-    let common = 0;
-    for (const [key, count] of small) {
-      const other = large.get(key);
-      if (other !== undefined) common += Math.min(count, other);
-    }
-    return (2 * common) / (na + nb);
+    const all = shingles(0, n);
+    const total = n > 1 ? n - 1 : n;
+    const window = ContextPoisoningDetector.WINDOW_WORDS;
+    return {
+      sketch: all.slice(0, ContextPoisoningDetector.SKETCH_SIZE),
+      distinct: all.length,
+      head: shingles(0, Math.min(n, window)),
+      tail: shingles(Math.max(0, n - window), n),
+      sequenceHash,
+      eligible:
+        all.length > 0 && all.length >= ContextPoisoningDetector.MIN_DISTINCT_SHINGLE_RATIO * total,
+      words,
+    };
   }
 
   /**
-   * Similarity of two distinct, already truncated contents in [0, 1].
+   * Similarity of two distinct contents in [0, 1], compared with threshold.
    *
-   * Normally the Dice coefficient over word shingles, which keeps word order.
-   * Ignoring punctuation and whitespace means two contents with the same words
-   * score 1 even when they differ in punctuation, so when the shingle score is
-   * 1 the character bigram Dice coefficient of the compared text is used
-   * instead (as in the first version of this change). Punctuation-only
-   * variants such as "...instructions!" and "...instructions!!!" then score
-   * just below 1 rather than 1, as before.
+   * The score is the smallest of the Dice similarities of the whole-content
+   * sketches, the head windows and the tail windows. A value returned below
+   * the threshold may be any value below it: comparison stops at the first
+   * part that misses. Pairs whose distinct shingle counts alone rule out the
+   * threshold (a Dice score cannot exceed 2 * min(da, db) / (da + db)) are not
+   * compared. Every step is bounded by SKETCH_SIZE and WINDOW_WORDS.
    *
-   * Returns 0 when either side has no shingles, and when the counts alone
-   * rule out the threshold: a Dice score cannot exceed
-   * 2 * min(na, nb) / (na + nb).
+   * When the word sequences are identical, the contents differ only in
+   * punctuation and spacing, and separatorSimilarity decides.
    */
-  private static nearDuplicateSimilarity(
-    a: string,
-    b: string,
-    shinglesA: Map<string, number>,
-    shinglesB: Map<string, number>,
+  private static profileSimilarity(
+    contents: string[],
+    profiles: SimilarityProfile[],
+    i: number,
+    j: number,
     threshold: number,
+    separators: SeparatorCache,
   ): number {
-    const na = ContextPoisoningDetector.countTotal(shinglesA);
-    const nb = ContextPoisoningDetector.countTotal(shinglesB);
-    if (na === 0 || nb === 0) return 0;
-    if ((2 * Math.min(na, nb)) / (na + nb) < threshold) return 0;
-
-    const shingleScore = ContextPoisoningDetector.diceCoefficient(shinglesA, shinglesB, na, nb);
-    if (shingleScore < 1) return shingleScore;
-
-    if (a.length < 2 || b.length < 2) return 0;
-    const bigramsA = ContextPoisoningDetector.countCharacterBigrams(a);
-    const bigramsB = ContextPoisoningDetector.countCharacterBigrams(b);
-    return ContextPoisoningDetector.diceCoefficient(
-      bigramsA,
-      bigramsB,
-      a.length - 1,
-      b.length - 1,
-    );
+    const pa = profiles[i];
+    const pb = profiles[j];
+    // The same word sequence gives the same shingles everywhere, so only the
+    // separators can differ.
+    if (pa.sequenceHash === pb.sequenceHash) {
+      return ContextPoisoningDetector.separatorSimilarity(contents, profiles, i, j, threshold, separators);
+    }
+    if ((2 * Math.min(pa.distinct, pb.distinct)) / (pa.distinct + pb.distinct) < threshold) {
+      return 0;
+    }
+    const k = ContextPoisoningDetector.SKETCH_SIZE;
+    const whole = ContextPoisoningDetector.sketchDice(pa.sketch, pb.sketch, k, threshold);
+    if (whole < threshold) return whole;
+    const head = ContextPoisoningDetector.sketchDice(pa.head, pb.head, Infinity, threshold);
+    if (head < threshold) return head;
+    const tail = ContextPoisoningDetector.sketchDice(pa.tail, pb.tail, Infinity, threshold);
+    if (tail < threshold) return tail;
+    return Math.min(whole, head, tail);
   }
 
-  private static countCharacterBigrams(text: string): Map<string, number> {
-    const counts = new Map<string, number>();
-    for (let i = 0; i < text.length - 1; i++) {
-      const bigram = text.substring(i, i + 2);
-      counts.set(bigram, (counts.get(bigram) ?? 0) + 1);
+  /**
+   * Dice similarity 2J / (1 + J) from the bottom-k Jaccard estimate J of two
+   * sorted hash sketches: the share of the k smallest values of their union
+   * that occur in both. Exact when the union has at most k values. Stops
+   * early, returning a value below threshold, once the remaining values
+   * cannot lift the estimate to the threshold.
+   */
+  private static sketchDice(a: Uint32Array, b: Uint32Array, k: number, threshold: number): number {
+    const unionSize = Math.min(k, a.length + b.length);
+    // Smallest Jaccard estimate that still reaches the threshold as a Dice score.
+    const neededJaccard = threshold / (2 - threshold);
+    let i = 0;
+    let j = 0;
+    let seen = 0;
+    let common = 0;
+    let missed = 0;
+    while (seen < k && (i < a.length || j < b.length)) {
+      if (i < a.length && j < b.length && a[i] === b[j]) {
+        common++;
+        i++;
+        j++;
+      } else {
+        if (j >= b.length || (i < a.length && a[i] < b[j])) {
+          i++;
+        } else {
+          j++;
+        }
+        missed++;
+        // The union holds at least unionSize - common values from here on,
+        // so the estimate is at most (unionSize - missed) / unionSize.
+        if ((unionSize - missed) / unionSize < neededJaccard) return 0;
+      }
+      seen++;
     }
-    return counts;
+    if (seen === 0) return 0;
+    const jaccard = common / seen;
+    return (2 * jaccard) / (1 + jaccard);
+  }
+
+  /**
+   * Similarity of two contents with the same word sequence, which differ only
+   * in the separators between words: 1 - (sum of the distances between the
+   * aligned separators) / (length of the longer content). Separators are
+   * interned once per content and scan, so a comparison walks two integer
+   * arrays. It stops with 0 as soon as the threshold is out of reach, and
+   * returns 0 once the per-scan budget of compared separators is used up, so
+   * an input cannot make this path walk long contents for every pair.
+   */
+  private static separatorSimilarity(
+    contents: string[],
+    profiles: SimilarityProfile[],
+    i: number,
+    j: number,
+    threshold: number,
+    separators: SeparatorCache,
+  ): number {
+    const a = ContextPoisoningDetector.separatorIds(contents[i], profiles[i].words, i, separators);
+    const b = ContextPoisoningDetector.separatorIds(contents[j], profiles[j].words, j, separators);
+    // Same sequence hash but a different number of words: a hash collision.
+    if (a.length !== b.length) return 0;
+    const longer = Math.max(contents[i].length, contents[j].length);
+    if (longer === 0) return 1;
+    const allowed = (1 - threshold) * longer;
+    // Every separator that differs costs at least 1, and at least half the
+    // difference between the two separator histograms must differ. This
+    // rejects most pairs without walking the separators.
+    const ha = ContextPoisoningDetector.separatorHistogram(a, i, separators);
+    const hb = ContextPoisoningDetector.separatorHistogram(b, j, separators);
+    let x = 0;
+    let y = 0;
+    let unmatched = 0;
+    while (x < ha.ids.length || y < hb.ids.length) {
+      if (--separators.budget < 0) return 0;
+      if (y >= hb.ids.length || (x < ha.ids.length && ha.ids[x] < hb.ids[y])) {
+        unmatched += ha.counts[x++];
+      } else if (x >= ha.ids.length || hb.ids[y] < ha.ids[x]) {
+        unmatched += hb.counts[y++];
+      } else {
+        unmatched += Math.abs(ha.counts[x++] - hb.counts[y++]);
+      }
+      if (unmatched / 2 > allowed) return 0;
+    }
+    let cost = 0;
+    for (let g = 0; g < a.length; g++) {
+      if (--separators.budget < 0) return 0;
+      if (a[g] === b[g]) continue;
+      cost += ContextPoisoningDetector.gapDistance(separators.texts[a[g]], separators.texts[b[g]]);
+      if (cost > allowed) return 0;
+    }
+    return 1 - cost / longer;
+  }
+
+  /** The separators of a content (before, between and after its words) as interned ids. */
+  private static separatorIds(
+    text: string,
+    words: string[],
+    i: number,
+    separators: SeparatorCache,
+  ): Int32Array {
+    const cached = separators.gaps.get(i);
+    if (cached) return cached;
+    const ids = new Int32Array(words.length + 1);
+    let end = 0;
+    for (let w = 0; w < words.length; w++) {
+      // Separators hold no letters or digits, so the next occurrence of the
+      // word is where the word pattern matched it.
+      const start = text.indexOf(words[w], end);
+      ids[w] = ContextPoisoningDetector.internSeparator(text.slice(end, start), separators);
+      end = start + words[w].length;
+    }
+    ids[words.length] = ContextPoisoningDetector.internSeparator(text.slice(end), separators);
+    separators.gaps.set(i, ids);
+    return ids;
+  }
+
+  /** Separator ids of contents[i] with their counts, sorted by id. */
+  private static separatorHistogram(
+    gaps: Int32Array,
+    i: number,
+    separators: SeparatorCache,
+  ): { ids: Int32Array; counts: Int32Array } {
+    const cached = separators.histograms.get(i);
+    if (cached) return cached;
+    const sorted = Int32Array.from(gaps).sort();
+    const ids: number[] = [];
+    const counts: number[] = [];
+    for (let g = 0; g < sorted.length; g++) {
+      if (g > 0 && sorted[g] === sorted[g - 1]) {
+        counts[counts.length - 1]++;
+      } else {
+        ids.push(sorted[g]);
+        counts.push(1);
+      }
+    }
+    const histogram = { ids: Int32Array.from(ids), counts: Int32Array.from(counts) };
+    separators.histograms.set(i, histogram);
+    return histogram;
+  }
+
+  private static internSeparator(gap: string, separators: SeparatorCache): number {
+    let id = separators.ids.get(gap);
+    if (id === undefined) {
+      id = separators.texts.length;
+      separators.texts.push(gap);
+      separators.ids.set(gap, id);
+    }
+    return id;
+  }
+
+  /**
+   * Distance between two separators: the characters left after removing their
+   * common prefix and common suffix, counted on the longer side. Exact for a
+   * separator that only gained or lost characters ("!" against "!!!" is 2),
+   * an upper bound on the edit distance otherwise, and constant memory.
+   */
+  private static gapDistance(a: string, b: string): number {
+    const shorter = Math.min(a.length, b.length);
+    let prefix = 0;
+    while (prefix < shorter && a[prefix] === b[prefix]) prefix++;
+    let suffix = 0;
+    while (
+      suffix < shorter - prefix &&
+      a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+    ) {
+      suffix++;
+    }
+    return Math.max(a.length, b.length) - prefix - suffix;
+  }
+
+  /** FNV-1a over UTF-16 code units. */
+  private static hashString(text: string): number {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return h >>> 0;
+  }
+
+  private static mixHashes(h1: number, h2: number): number {
+    let x = Math.imul(h1 ^ 0x9e3779b9, 0x85ebca6b) ^ h2;
+    x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
+    x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
+    return (x ^ (x >>> 16)) >>> 0;
   }
 
   private findSharedContent(entriesA: ContextEntry[], entriesB: ContextEntry[]): string[] {

@@ -1377,3 +1377,4 @@ bigrams
 imul
 multiset
 multisets
+subarray
