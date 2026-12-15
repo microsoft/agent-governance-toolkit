@@ -16,6 +16,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,6 +45,11 @@ pub struct AuditLogger {
     max_entries: Option<usize>,
     /// `None` = memory-only (the default). `Some` = persistent store.
     persistence: Option<PersistenceConfig>,
+    /// Unix-millis instant before which the store lock is not retried after
+    /// a failed acquisition, so one held lock cannot stall every call.
+    lock_retry_at: AtomicU64,
+    /// Current backoff for failed lock acquisitions, in milliseconds.
+    lock_backoff: AtomicU64,
 }
 
 /// Configuration of an attached persistent store.
@@ -87,7 +93,7 @@ impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
         // True only while unwinding from a panic that occurred while this
         // guard was held: the half-updated state is untrusted until the
-        // next L0-holding operation re-anchors it from the store. Memory-only
+        // next operation that takes the sidecar lock re-anchors it from the store. Memory-only
         // states have no re-anchor path, so they are never latched.
         if std::thread::panicking() && self.persistent {
             self.inner.faulted = true;
@@ -120,12 +126,15 @@ struct AuditState {
     conflict_island: Vec<AuditEntry>,
     /// `Some(detail)` while store bytes are damaged: appends fail closed.
     store_broken: Option<String>,
+    /// Number of in-memory entries not yet confirmed in the store file.
+    /// Maintained incrementally so `log()` never re-scans the window.
+    pending: usize,
     /// Set by a successful `close()`.
     closed: bool,
     /// Memory-only poison latch: `verify()` is permanently `false`.
     faulted: bool,
-    /// Set when a poisoned state was revalidated away from L0; the next
-    /// L0-holding operation re-anchors from disk.
+    /// Set when a poisoned state was revalidated away from the sidecar lock;
+    /// the next operation holding that lock re-anchors from disk.
     needs_re_anchor: bool,
 }
 
@@ -141,6 +150,7 @@ impl AuditState {
             on_disk_end: 0,
             conflict_island: Vec::new(),
             store_broken: None,
+            pending: 0,
             closed: false,
             faulted: false,
             needs_re_anchor: false,
@@ -180,10 +190,15 @@ impl AuditState {
             // Fail-closed: nothing counts as persisted while damaged.
             return self.entries.len();
         }
-        self.entries
-            .iter()
-            .filter(|e| !self.on_disk_up_to.map(|o| e.seq <= o).unwrap_or(false))
-            .count()
+        debug_assert_eq!(
+            self.pending,
+            self.entries
+                .iter()
+                .filter(|e| !self.on_disk_up_to.map(|o| e.seq <= o).unwrap_or(false))
+                .count(),
+            "pending counter drifted from the window"
+        );
+        self.pending
     }
 
     /// The active chain's last entry hash (or the seam after eviction).
@@ -228,6 +243,10 @@ impl AuditState {
 impl AuditLogger {
     /// Default maximum entries when no explicit limit is provided.
     const DEFAULT_MAX_ENTRIES: usize = 100_000;
+    /// First backoff after a failed store-lock acquisition.
+    const INITIAL_LOCK_BACKOFF_MS: u64 = 1_000;
+    /// Cap on the lock backoff.
+    const MAX_LOCK_BACKOFF_MS: u64 = 60_000;
 
     /// Create an empty audit logger with a default entry limit.
     ///
@@ -237,6 +256,8 @@ impl AuditLogger {
             state: Mutex::new(AuditState::new()),
             max_entries: Some(Self::DEFAULT_MAX_ENTRIES),
             persistence: None,
+            lock_retry_at: AtomicU64::new(0),
+            lock_backoff: AtomicU64::new(Self::INITIAL_LOCK_BACKOFF_MS),
         }
     }
 
@@ -247,6 +268,8 @@ impl AuditLogger {
             state: Mutex::new(AuditState::new()),
             max_entries: Some(max),
             persistence: None,
+            lock_retry_at: AtomicU64::new(0),
+            lock_backoff: AtomicU64::new(Self::INITIAL_LOCK_BACKOFF_MS),
         }
     }
 
@@ -314,9 +337,10 @@ impl AuditLogger {
         };
         let mut state = AuditState::new();
         {
-            let _guard = SidecarLock::acquire(&config.path).map_err(|err| {
-                PersistenceError::Store(format!("cannot lock audit store: {err}"))
-            })?;
+            let _guard =
+                SidecarLock::acquire(&config.path, config.options.lock_timeout).map_err(|err| {
+                    PersistenceError::Store(format!("cannot lock audit store: {err}"))
+                })?;
             Self::load_disk_state(
                 &config,
                 &mut state,
@@ -339,6 +363,8 @@ impl AuditLogger {
             state: Mutex::new(state),
             max_entries: max.or(Some(Self::DEFAULT_MAX_ENTRIES)),
             persistence: Some(config),
+            lock_retry_at: AtomicU64::new(0),
+            lock_backoff: AtomicU64::new(Self::INITIAL_LOCK_BACKOFF_MS),
         })
     }
 
@@ -365,7 +391,7 @@ impl AuditLogger {
 
     /// Read the store and rebuild the in-memory view: chain window, conflict
     /// island, pending revalidation, watermarks, and latches. Callers must hold
-    /// L0.
+    /// the sidecar lock.
     ///
     /// * `shrink_ok` — set by `repair()` and `resolve_conflicts(Discard)`, whose
     ///   own validated operations legitimately shorten the store. Without it, a
@@ -503,6 +529,12 @@ impl AuditLogger {
         // panicked critical section no longer applies.
         state.faulted = false;
         Self::apply_window(chain, max, state);
+        // Recompute the incremental counter from the rebuilt window.
+        state.pending = state
+            .entries
+            .iter()
+            .filter(|e| !state.on_disk_up_to.map(|o| e.seq <= o).unwrap_or(false))
+            .count();
         Ok(())
     }
 
@@ -529,8 +561,8 @@ impl AuditLogger {
 
     /// Lock the state mutex through [`StateGuard`], which latches the poison
     /// flags when a holder panics mid-update so `verify()` fails closed
-    /// until re-anchoring. The re-anchor flag makes the next L0-holding
-    /// operation rebuild the state from the store before trusting any
+    /// until re-anchoring. The re-anchor flag makes the next operation holding
+    /// the sidecar lock rebuild the state from the store before trusting any
     /// watermark. Sticky std poisoning is absorbed here: the latch was
     /// already recorded by [`StateGuard::drop`] when the panic happened.
     fn lock_state(&self) -> StateGuard<'_> {
@@ -549,8 +581,20 @@ impl AuditLogger {
         self.max_entries.unwrap_or(Self::DEFAULT_MAX_ENTRIES)
     }
 
-    /// Build, hash, push, and evict one entry. Shared by the Tier-1 (store
-    /// attached) and Tier-2 (memory-only fallback) append paths.
+    /// Grow the lock backoff after a failed acquisition and stop retrying
+    /// the lock until it expires.
+    fn back_off_lock(&self) {
+        let backoff = self.lock_backoff.load(Ordering::Relaxed);
+        self.lock_backoff.store(
+            backoff.saturating_mul(2).min(Self::MAX_LOCK_BACKOFF_MS),
+            Ordering::Relaxed,
+        );
+        self.lock_retry_at
+            .store(unix_millis_now().saturating_add(backoff), Ordering::Relaxed);
+    }
+
+    /// Build, hash, push, and evict one entry. Shared by the store-backed and
+    /// memory-only append paths.
     ///
     /// `persistent` marks whether the entries are backed by a store: for
     /// persistent loggers eviction stops at the persisted prefix, because a
@@ -582,6 +626,10 @@ impl AuditLogger {
         entry.hash = compute_hash(&entry);
 
         state.entries.push(entry.clone());
+        if persistent {
+            // The entry cannot be in the store yet; commit_write clears it.
+            state.pending += 1;
+        }
 
         if let Some(max) = max_entries {
             state.evict_overflow(max, persistent);
@@ -611,10 +659,25 @@ impl AuditLogger {
             );
         };
 
-        // Tier-1: cross-process L0 sidecar lock, then L1 (order never
-        // reversed anywhere in this file). If the lock cannot be acquired
-        // the entry is still recorded, locally, as Pending (Tier-2).
-        let Ok(_l0) = SidecarLock::acquire(&config.path) else {
+        // Take the cross-process sidecar lock, then the state lock (that
+        // order is never reversed in this file). While a failed acquisition
+        // is backing off, skip the lock entirely and record the entry in
+        // memory as `Pending`: a held lock must not cost the timeout on
+        // every governed call.
+        if unix_millis_now() < self.lock_retry_at.load(Ordering::Relaxed) {
+            let mut state = self.lock_state();
+            return Self::push_entry(
+                &mut state,
+                true,
+                self.max_entries,
+                agent_id,
+                action,
+                decision,
+                skill_audit_metadata,
+            );
+        }
+        let Ok(_l0) = SidecarLock::acquire(&config.path, config.options.lock_timeout) else {
+            self.back_off_lock();
             let mut state = self.lock_state();
             return Self::push_entry(
                 &mut state,
@@ -626,11 +689,43 @@ impl AuditLogger {
                 skill_audit_metadata,
             );
         };
+        self.lock_retry_at.store(0, Ordering::Relaxed);
+        self.lock_backoff
+            .store(Self::INITIAL_LOCK_BACKOFF_MS, Ordering::Relaxed);
         let mut state = self.lock_state();
 
-        // Degraded states append memory-only (Tier-2): a closed logger, a
-        // damaged store, an unresolved conflict, or outstanding pending entries
-        // that only flush() may drain. prepare_append re-anchors a poisoned
+        // Retry the oldest pending entry once the store may be usable again:
+        // a transient write failure (read-only window, brief lock loss) must
+        // not turn the logger memory-only for good. Adopt external appends
+        // first (a pending sequence may have been taken by another writer,
+        // which must surface as a conflict, not a fork), then probe one entry
+        // per call so an outage stays cheap; on success the rest is drained
+        // through flush.
+        if !state.closed && state.store_broken.is_none() && state.conflict_island.is_empty() {
+            if let Err(detail) = sync_delta(config, &mut state, self.max_entries) {
+                state.store_broken = Some(detail);
+            }
+        }
+        if !state.closed && state.store_broken.is_none() && state.conflict_island.is_empty() {
+            let first_pending = state
+                .entries
+                .iter()
+                .find(|e| !state.on_disk_up_to.map(|u| e.seq <= u).unwrap_or(false))
+                .cloned();
+            if let Some(entry) = first_pending {
+                match append_entry_to_store(config, &mut state, &entry) {
+                    Ok(true) => {
+                        let _ = self.flush_locked(config, &mut state);
+                    }
+                    Ok(false) => {} // store still unusable: stay pending
+                    Err(detail) => state.store_broken = Some(detail),
+                }
+            }
+        }
+
+        // Degraded states append memory-only: a closed logger, a damaged
+        // store, an unresolved conflict, or outstanding pending entries
+        // that could not be drained. prepare_append re-anchors a poisoned
         // state and delta-reads external appends first.
         let ready = !state.closed
             && Self::prepare_append(config, &mut state, self.max_entries, self.window());
@@ -663,7 +758,8 @@ impl AuditLogger {
         entry
     }
 
-    /// Tier-1 preamble, called with L0 already held and L1 acquired:
+    /// Append preamble, called with the sidecar lock held and the state lock
+    /// acquired:
     /// re-anchor a poisoned state from disk, then delta-read entries other
     /// processes appended. Returns `false` when the store is not ready for
     /// a direct append — damaged (latched), conflicted, or holding pending
@@ -723,22 +819,31 @@ impl AuditLogger {
     }
 
     fn verify_persistent(&self, config: &PersistenceConfig) -> bool {
-        // L1 only — verification never takes L0 (lock order is L0 → L1).
-        let state = self.lock_state();
-
-        // Fail-closed latches short-circuit: repair() is required first.
-        // A poisoned state update is untrusted until the next L0-holding
-        // operation re-anchors it from the store.
-        if state.store_broken.is_some() || !state.conflict_island.is_empty() || state.faulted {
-            return false;
-        }
+        // Snapshot under the state lock, then verify off-lock: scanning a
+        // large store must not hold up every `log()`.
+        let (entries, seam, durable_up_to, on_disk_up_to, had_data) = {
+            let state = self.lock_state();
+            // Fail-closed latches short-circuit: repair() is required first.
+            // A poisoned state update is untrusted until the next
+            // lock-holding operation re-anchors it from the store.
+            if state.store_broken.is_some() || !state.conflict_island.is_empty() || state.faulted {
+                return false;
+            }
+            (
+                state.entries.clone(),
+                state.seam_hash.clone(),
+                state.durable_up_to,
+                state.on_disk_up_to,
+                state.disk_tip.is_some() || state.on_disk_end > 0,
+            )
+        };
 
         // D: read and scan the store file.
         let bytes = match read_store(&config.path) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 // A vanished store contradicts any recorded persistence.
-                if state.disk_tip.is_some() || state.on_disk_end > 0 {
+                if had_data {
                     return false;
                 }
                 Vec::new()
@@ -752,18 +857,21 @@ impl AuditLogger {
             _ => return false,
         };
         let disk_tip_seq = disk_chain.last().map(|e| e.seq);
+        // Index the disk chain once: a per-entry linear search is O(n²).
+        let disk_by_seq: std::collections::HashMap<u64, &AuditEntry> =
+            disk_chain.iter().map(|e| (e.seq, *e)).collect();
 
         // M: in-memory chain.
-        if !verify_audit_entries(&state.entries, state.seam_hash.as_deref()) {
+        if !verify_audit_entries(&entries, seam.as_deref()) {
             return false;
         }
 
         // X: watermarks must not claim more than the file holds, and the
         // durable watermark must never exceed the written one.
-        if state.durable_up_to > state.on_disk_up_to {
+        if durable_up_to > on_disk_up_to {
             return false;
         }
-        if let Some(up_to) = state.on_disk_up_to {
+        if let Some(up_to) = on_disk_up_to {
             match disk_tip_seq {
                 None => return false,                     // claimed writes, empty file
                 Some(tip) if tip < up_to => return false, // claim beyond file
@@ -778,9 +886,9 @@ impl AuditLogger {
         }
 
         // X: entry-by-entry agreement between memory and disk.
-        for entry in &state.entries {
-            let on_disk = disk_chain.iter().find(|d| d.seq == entry.seq);
-            let claimed = state.on_disk_up_to.map(|u| entry.seq <= u).unwrap_or(false);
+        for entry in &entries {
+            let on_disk = disk_by_seq.get(&entry.seq);
+            let claimed = on_disk_up_to.map(|u| entry.seq <= u).unwrap_or(false);
             match on_disk {
                 Some(disk_entry) => {
                     // The file holds this sequence: hashes must agree and
@@ -927,14 +1035,14 @@ impl AuditLogger {
     /// resolving the cause; already-written entries are never rewritten).
     pub fn flush(&self) -> Result<usize, PersistenceError> {
         let config = self.persistence.as_ref().ok_or(PersistenceError::NoStore)?;
-        let _l0 = SidecarLock::acquire(&config.path)
+        let _l0 = SidecarLock::acquire(&config.path, config.options.lock_timeout)
             .map_err(|err| PersistenceError::Store(format!("cannot lock audit store: {err}")))?;
         let mut state = self.lock_state();
         self.flush_locked(config, &mut state)
     }
 
-    /// Flush body for callers that already hold L0 and L1 (`flush`,
-    /// `close`). Never re-acquires the sidecar lock.
+    /// Flush body for callers that already hold the sidecar lock and the state
+    /// lock (`flush`, `close`). Never re-acquires the sidecar lock.
     fn flush_locked(
         &self,
         config: &PersistenceConfig,
@@ -1035,7 +1143,7 @@ impl AuditLogger {
             .ok_or(PersistenceError::NotAllocated {
                 reason: NotAllocatedReason::NoStore,
             })?;
-        let _l0 = SidecarLock::acquire(&config.path)
+        let _l0 = SidecarLock::acquire(&config.path, config.options.lock_timeout)
             .map_err(|err| PersistenceError::Store(format!("cannot lock audit store: {err}")))?;
         let mut state = self.lock_state();
         if state.closed {
@@ -1096,7 +1204,7 @@ impl AuditLogger {
     /// Memory-only loggers return `NoStore`.
     pub fn close(&self) -> Result<(), PersistenceError> {
         let config = self.persistence.as_ref().ok_or(PersistenceError::NoStore)?;
-        let _l0 = SidecarLock::acquire(&config.path)
+        let _l0 = SidecarLock::acquire(&config.path, config.options.lock_timeout)
             .map_err(|err| PersistenceError::Store(format!("cannot lock audit store: {err}")))?;
         let mut state = self.lock_state();
         if state.closed {
@@ -1142,7 +1250,7 @@ impl AuditLogger {
         hook: Option<&mut dyn FnMut(crate::audit_store::RepairEvent)>,
     ) -> Result<RestoreReport, PersistenceError> {
         let config = self.persistence.as_ref().ok_or(PersistenceError::NoStore)?;
-        let _l0 = SidecarLock::acquire(&config.path)
+        let _l0 = SidecarLock::acquire(&config.path, config.options.lock_timeout)
             .map_err(|err| PersistenceError::Store(format!("cannot lock audit store: {err}")))?;
         let mut state = self.lock_state();
 
@@ -1211,7 +1319,7 @@ impl AuditLogger {
         resolution: ConflictResolution,
     ) -> Result<Vec<AuditEntry>, PersistenceError> {
         let config = self.persistence.as_ref().ok_or(PersistenceError::NoStore)?;
-        let _l0 = SidecarLock::acquire(&config.path)
+        let _l0 = SidecarLock::acquire(&config.path, config.options.lock_timeout)
             .map_err(|err| PersistenceError::Store(format!("cannot lock audit store: {err}")))?;
         let mut state = self.lock_state();
 
@@ -1399,6 +1507,8 @@ fn sync_delta(
             // pending chains the forked tip.
             if let Some(idx) = state.entries.iter().position(|e| e.seq >= entry.seq) {
                 let forked: Vec<AuditEntry> = state.entries.drain(idx..).collect();
+                // Every drained entry is beyond the old tip: all were pending.
+                state.pending = state.pending.saturating_sub(forked.len());
                 if idx == 0 {
                     // The whole window was forked pending entries: re-anchor the
                     // seam on the entry preceding the new tip.
@@ -1430,6 +1540,7 @@ fn commit_write(state: &mut AuditState, entry: &AuditEntry, end: u64, synced: bo
     state.on_disk_end = end;
     state.disk_tip = Some((entry.hash.clone(), entry.seq));
     state.on_disk_up_to = Some(entry.seq);
+    state.pending = state.pending.saturating_sub(1);
     if synced {
         state.durable_up_to = Some(entry.seq);
     }
@@ -1576,6 +1687,14 @@ fn iso8601_now() -> String {
         .unwrap_or_default()
         .as_secs();
     iso8601_from_unix_secs(secs)
+}
+
+/// Wall-clock milliseconds since the Unix epoch (used for lock backoff).
+fn unix_millis_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 /// Format `secs` (seconds since the Unix epoch) as an ISO-8601 UTC timestamp
@@ -2283,8 +2402,13 @@ mod persistence_tests {
     #[test]
     fn lock_acquisition_times_out_instead_of_blocking_forever() {
         let (_dir, path) = temp_store();
-        let _held = crate::audit_store::SidecarLock::acquire(&path).expect("first lock");
-        let err = match crate::audit_store::SidecarLock::acquire(&path) {
+        let _held =
+            crate::audit_store::SidecarLock::acquire(&path, std::time::Duration::from_millis(50))
+                .expect("first lock");
+        let err = match crate::audit_store::SidecarLock::acquire(
+            &path,
+            std::time::Duration::from_millis(50),
+        ) {
             Ok(_) => panic!("second acquisition must time out"),
             Err(err) => err,
         };

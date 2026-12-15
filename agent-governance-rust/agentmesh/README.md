@@ -549,9 +549,12 @@ let logger = AuditLogger::with_store_and_options(
 | `.<name>.rewrite-<pid>.tmp` | Hidden temp file for the atomic rewrite in `resolve_conflicts(Discard)` |
 
 On Unix the store, lock, and quarantine files are created owner-only
-(`0600`), and a symlinked store or lock path is refused. Lock acquisition
-waits at most ten seconds before failing, so another process holding the lock
-cannot stall `log()` on the governed path indefinitely.
+(`0600`), an existing loose file is tightened on the next write, and a
+symlinked (or swapped) store or lock path is refused on every reopen. Lock
+acquisition is bounded (one second by default, configurable through
+`StoreOptions::lock_timeout`) and backs off after a failure, so another
+process holding the lock cannot stall `log()` on the governed path
+indefinitely.
 
 **Threat model.** The chain is unkeyed SHA-256 with no external anchor: it
 detects accidental damage and naive tampering, not an attacker who can rewrite
@@ -607,7 +610,9 @@ With a store attached:
   concurrent writer can cause a transient `false`.
 - `repair()` quarantines invalid data before truncating a damaged tail, and
   returns a `RestoreReport` listing every quarantined artifact with its
-  SHA-256, byte length, and origin. It refuses a head-deleted store.
+  SHA-256, byte length, and origin. It refuses a head-deleted store; when the
+  damage starts at the first line (a torn write), the whole store is
+  quarantined and truncated to empty.
   `resolve_conflicts(ConflictResolution::Discard)` explicitly quarantines and
   removes a conflicting chain island from the active store.
   `ConflictResolution::Refuse` reports the island without mutating the store.

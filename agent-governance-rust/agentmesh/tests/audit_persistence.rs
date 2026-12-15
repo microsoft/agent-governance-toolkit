@@ -1217,3 +1217,74 @@ fn symlinked_store_path_is_refused() {
     };
     assert!(err.to_string().contains("symlinked"), "got: {err}");
 }
+
+#[test]
+fn transient_write_failure_recovers_without_losing_entries() {
+    let (_dir, path) = temp_store();
+    let logger = AuditLogger::with_store_and_max_entries(&path, 3).expect("open");
+    logger.log("agent-1", "entry-0", "allow");
+
+    // The store rejects writes for a while: entries accumulate as Pending.
+    set_readonly(&path, true);
+    for i in 1..4 {
+        logger.log("agent-1", &format!("entry-{i}"), "allow");
+    }
+    assert!(logger.has_pending());
+
+    // Once writable again, the next logs retry and drain the backlog: a
+    // transient failure must not leave the logger memory-only for good.
+    set_readonly(&path, false);
+    for i in 4..55 {
+        logger.log("agent-1", &format!("entry-{i}"), "allow");
+    }
+    let lines = fs::read(&path)
+        .expect("bytes")
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+    assert_eq!(lines, 55, "every entry reached the store after recovery");
+}
+
+#[cfg(unix)]
+#[test]
+fn store_swapped_for_a_symlink_after_open_is_refused() {
+    let (dir, path) = temp_store();
+    let logger = AuditLogger::with_store(&path).expect("open");
+    logger.log("agent-1", "first", "allow");
+
+    // Replace the store path with a symlink to the original file: a reopen
+    // must not follow it.
+    let moved = dir.path().join("moved.jsonl");
+    fs::rename(&path, &moved).expect("move store");
+    std::os::unix::fs::symlink(&moved, &path).expect("symlink");
+    let before = fs::read(&moved).expect("bytes");
+
+    let entry = logger.log("agent-1", "second", "allow");
+    assert_eq!(
+        logger.entry_status(entry.seq),
+        Some(EntryStatus::Pending),
+        "the append through a swapped symlink must be refused"
+    );
+    assert_eq!(
+        fs::read(&moved).expect("bytes"),
+        before,
+        "nothing was written through the symlink"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_store_permissions_are_tightened_on_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, path) = temp_store();
+    fs::write(&path, b"").expect("create store");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("loosen");
+    let logger = AuditLogger::with_store(&path).expect("open");
+    logger.log("agent-1", "data.read", "allow");
+    let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+    assert_eq!(
+        mode & 0o777,
+        0o600,
+        "an existing loose store is tightened on the next write"
+    );
+}

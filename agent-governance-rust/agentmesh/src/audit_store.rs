@@ -4,14 +4,15 @@
 //! Cross-process durable audit store for [`AuditLogger`](crate::audit::AuditLogger).
 //!
 //! Design: append-only JSONL store at `<path>`, sidecar lock `<path>.lock`
-//! (created once, never deleted) providing the cross-process lock (L0), and
+//! (created once, never deleted) providing the cross-process lock, and
 //! quarantine-based explicit repair.
 //!
 //! Locking rules:
 //!
-//! * L0 (sidecar file lock) is acquired *before* L1 (the logger state mutex).
-//! * No operation acquires L0 while already holding L1.
-//! * The sidecar handle is opened per operation; cores never re-enter L0.
+//! * The sidecar file lock is acquired *before* the logger state mutex.
+//! * No operation acquires the sidecar lock while already holding the state
+//!   mutex.
+//! * The sidecar handle is opened per operation; cores never re-enter it.
 //!
 //! Repair sequence: scan the store → capture the invalid tail to
 //! `<path>.part` → content sync → directory fsync → rename to
@@ -31,13 +32,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// [`PersistenceError::RepairRace`].
 pub(crate) const MAX_REPAIR_ATTEMPTS: usize = 3;
 
-/// Maximum time a sidecar lock acquisition waits before failing with
-/// [`std::io::ErrorKind::WouldBlock`]. Shortened under unit tests so the
-/// timeout path is covered without a long wait.
-#[cfg(not(test))]
-const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(test)]
-const LOCK_TIMEOUT: Duration = Duration::from_millis(200);
+/// Default bound on a single store-lock acquisition. The lock only guards
+/// short append/repair critical sections, and `log()` sits on the governed
+/// path, so waiting is capped by default and configurable through
+/// [`StoreOptions::lock_timeout`].
+pub(crate) const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 
 // ─────────────────────────── Public status types ───────────────────────────
 
@@ -151,7 +150,7 @@ pub enum ConflictResolution {
 }
 
 /// Options for a persistent audit store.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct StoreOptions {
     /// When `true`, every append is followed by `sync_all` before the entry
     /// is reported [`EntryStatus::Durable`]. Default `false`: plain `log()`
@@ -164,6 +163,21 @@ pub struct StoreOptions {
     /// as `Pending` until `repair()`/`resolve_conflicts()` runs (callers can
     /// still detect this through `persistence_mode()` and `verify()`).
     pub strict_open: bool,
+    /// Maximum time one store-lock acquisition waits before giving up and
+    /// recording the entry in memory as `Pending`. Default 1 second; a logger
+    /// also stops retrying the lock for a growing backoff after a failure,
+    /// so a held lock cannot stall every governed call.
+    pub lock_timeout: Duration,
+}
+
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self {
+            fsync_each_write: false,
+            strict_open: false,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+        }
+    }
 }
 
 // ───────────────────────────── Error type ──────────────────────────────────
@@ -288,7 +302,7 @@ impl From<std::io::Error> for PersistenceError {
     }
 }
 
-// ─────────────────────────── Sidecar lock (L0) ─────────────────────────────
+// ─────────────────────────── Sidecar lock ─────────────────────────────────
 
 /// Path of the sidecar lock file for a store. The file is created once and
 /// never deleted, so lock identity is stable across runs.
@@ -313,18 +327,56 @@ pub(crate) fn reject_symlink(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Open `path` for writing through `options` and, on Unix, force owner-only
+/// permissions and confirm the handle still names `path` itself.
+///
+/// The check runs on every reopen, not only at logger construction: a path
+/// swapped for a symlink (or a different file) after open must not be written
+/// through. An existing file with loose permissions is tightened here too.
+fn open_secure(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata()?;
+        match std::fs::symlink_metadata(path) {
+            Ok(link)
+                if !link.file_type().is_symlink()
+                    && meta.dev() == link.dev()
+                    && meta.ino() == link.ino() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlinked or replaced audit store path '{}'",
+                        path.display()
+                    ),
+                ))
+            }
+            Err(err) => return Err(err),
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
 /// Cross-process exclusive lock over a store's sidecar file.
 ///
-/// Acquisition waits at most [`LOCK_TIMEOUT`] for the lock, so a process
-/// holding it cannot stall `log()` on the governed path indefinitely.
-/// Dropping the guard releases the lock; the sidecar file itself is never
-/// removed. The sidecar is created owner-only (`0600`) on Unix.
+/// Acquisition waits at most `timeout` for the lock, so a process holding it
+/// cannot stall `log()` on the governed path indefinitely. Dropping the guard
+/// releases the lock; the sidecar file itself is never removed and is kept
+/// owner-only (`0600`) on Unix.
 pub(crate) struct SidecarLock {
     file: File,
 }
 
 impl SidecarLock {
-    pub(crate) fn acquire(store: &Path) -> std::io::Result<Self> {
+    pub(crate) fn acquire(store: &Path, timeout: Duration) -> std::io::Result<Self> {
         let path = lock_path(store);
         let mut options = OpenOptions::new();
         options
@@ -332,24 +384,17 @@ impl SidecarLock {
             .truncate(false) // never truncate an existing lock file
             .read(true)
             .write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(&path)?;
+        let file = open_secure(&path, &mut options)?;
 
         let start = Instant::now();
         loop {
             match file.try_lock() {
                 Ok(()) => break,
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    if start.elapsed() >= LOCK_TIMEOUT {
+                    if start.elapsed() >= timeout {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::WouldBlock,
-                            format!(
-                                "timed out after {LOCK_TIMEOUT:?} waiting for the audit store lock"
-                            ),
+                            format!("timed out after {timeout:?} waiting for the audit store lock"),
                         ));
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -687,12 +732,7 @@ pub(crate) fn capture_tail(store: &Path, tail: &[u8]) -> std::io::Result<Capture
     let (part_path, final_path) = fresh_quarantine_paths(store);
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&part_path)?;
+    let mut file = open_secure(&part_path, &mut options)?;
     file.write_all(tail)?;
     file.sync_all()?;
     drop(file);
@@ -718,7 +758,9 @@ fn promote_part(part: &Path, content: &[u8]) -> std::io::Result<CapturedQuaranti
             "quarantine target already exists",
         ));
     }
-    let file = OpenOptions::new().write(true).open(part)?;
+    let mut options = OpenOptions::new();
+    options.write(true);
+    let file = open_secure(part, &mut options)?;
     file.sync_all()?;
     drop(file);
     std::fs::rename(part, &final_path)?;
@@ -734,7 +776,9 @@ fn promote_part(part: &Path, content: &[u8]) -> std::io::Result<CapturedQuaranti
 /// The artifact stays complete only after the delta's `sync_all` and record
 /// update.
 pub(crate) fn append_delta(cap: &mut CapturedQuarantine, delta: &[u8]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().append(true).open(&cap.path)?;
+    let mut options = OpenOptions::new();
+    options.append(true);
+    let mut file = open_secure(&cap.path, &mut options)?;
     file.write_all(delta)?;
     file.sync_all()?;
     cap.content.extend_from_slice(delta);
@@ -1030,7 +1074,9 @@ pub(crate) fn repair_store(
                 if now_tail == tail_capture.as_slice() {
                     // Exact match → truncation.
                     {
-                        let file = OpenOptions::new().write(true).open(store)?;
+                        let mut options = OpenOptions::new();
+                        options.write(true);
+                        let file = open_secure(store, &mut options)?;
                         file.set_len(at)?;
                         file.sync_all()?;
                     }
@@ -1159,12 +1205,7 @@ pub(crate) fn rewrite_store(store: &Path, new_bytes: &[u8]) -> std::io::Result<(
     let tmp = parent.join(format!(".{file_name}.rewrite-{}.tmp", std::process::id()));
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
+    let mut file = open_secure(&tmp, &mut options)?;
     file.write_all(new_bytes)?;
     file.sync_all()?;
     drop(file);
@@ -1183,12 +1224,7 @@ pub(crate) fn rewrite_store(store: &Path, new_bytes: &[u8]) -> std::io::Result<(
 pub(crate) fn append_line(path: &Path, line: &[u8], sync: bool) -> std::io::Result<u64> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
+    let mut file = open_secure(path, &mut options)?;
     file.write_all(line)?;
     let end = file.stream_position()?;
     if sync {
@@ -1197,7 +1233,7 @@ pub(crate) fn append_line(path: &Path, line: &[u8], sync: bool) -> std::io::Resu
     Ok(end)
 }
 
-/// Byte offset after appending (used by Tier-1 appends); also syncs the
+/// Byte offset after appending (used by store-backed appends); also syncs the
 /// parent directory on Unix so a newly created store file is durable.
 pub(crate) fn append_line_durable_dir(
     path: &Path,
