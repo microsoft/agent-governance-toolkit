@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 import threading
 import time
-from types import SimpleNamespace
+from unittest.mock import Mock
 import pytest
 from agent_rag_governance.rate_limiter import RateLimiter
 
@@ -56,11 +56,14 @@ def test_delayed_caller_uses_admission_time(monkeypatch: pytest.MonkeyPatch) -> 
     from agent_rag_governance import rate_limiter
 
     now = [0.0]
-    monkeypatch.setattr(rate_limiter, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    # Keep unrelated users of the shared time module on the real clock.
+    clock = Mock(wraps=time)
+    clock.monotonic.side_effect = lambda: now[0]
+    monkeypatch.setattr(rate_limiter, "time", clock)
     limiter = RateLimiter(window_seconds=5)
     paused = threading.Event()
     release = threading.Event()
-    admissions = []
+    lock_entries = []
     allowed = {}
 
     class ScheduledLock:
@@ -72,7 +75,7 @@ def test_delayed_caller_uses_admission_time(monkeypatch: pytest.MonkeyPatch) -> 
                 paused.set()
                 assert release.wait(timeout=5)
             self.lock.acquire()
-            admissions.append((threading.current_thread().name, now[0]))
+            lock_entries.append((threading.current_thread().name, now[0]))
 
         def __exit__(self, *args):
             self.lock.release()
@@ -99,14 +102,18 @@ def test_delayed_caller_uses_admission_time(monkeypatch: pytest.MonkeyPatch) -> 
     assert limiter.check("agent", limit=2)
     now[0] = 15.2
     assert not limiter.check("agent", limit=2)
-    assert [at for _, at in admissions] == [10.0, 10.5, 15.1, 15.2]
+    assert [at for _, at in lock_entries] == [10.0, 10.5, 15.1, 15.2]
 
 
 def test_exact_window_boundary_is_still_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guard the existing inclusive boundary independently of the lock timing fix."""
     from agent_rag_governance import rate_limiter
 
     now = [10.0]
-    monkeypatch.setattr(rate_limiter, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    # Keep unrelated users of the shared time module on the real clock.
+    clock = Mock(wraps=time)
+    clock.monotonic.side_effect = lambda: now[0]
+    monkeypatch.setattr(rate_limiter, "time", clock)
     limiter = RateLimiter(window_seconds=5)
     assert limiter.check("agent", limit=1)
     now[0] = 15.0
