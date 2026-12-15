@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from .binding import ActionBinding
 from .models import (
@@ -151,9 +151,21 @@ class ApprovalCoordinator:
         chain_id: str,
         ttl_seconds: float,
         target_resource: Optional[str] = None,
+        action_preview: Optional[Mapping[str, Any]] = None,
+        include_action_preview: bool = False,
         fail_closed_on_timeout: bool = True,
     ) -> tuple[PolicyDecisionRecord, ApprovalRequest]:
-        """Open a durable approval request for a ``require_approval`` decision."""
+                """Open a durable approval request for a ``require_approval`` decision.
+
+        The request always carries the binding's tool name and tool schema
+        version, so an approver can see which tool will run (issue #4363).
+        The binding's parameters are disclosed only when the caller opts
+        in: pass ``include_action_preview=True`` to present the full
+        parameter set, or pass ``action_preview`` with a caller-chosen
+        projection (for example a redacted subset). A projection that
+        differs from the full parameters is stored with
+        ``action_preview_partial=True``.
+        """
         chain = self.chains.get(chain_id)
         if chain is None:
             raise ApprovalProtocolError(f"unknown approval chain: {chain_id!r}")
@@ -168,6 +180,13 @@ class ApprovalCoordinator:
             verdict=Verdict.REQUIRE_APPROVAL,
         )
         now = self.clock()
+        preview: Optional[dict[str, Any]] = None
+        preview_partial = False
+        if action_preview is not None:
+            preview = dict(action_preview)
+            preview_partial = preview != dict(binding.parameters)
+        elif include_action_preview:
+            preview = dict(binding.parameters)
         request = ApprovalRequest(
             policy_decision_id=decision.policy_decision_id,
             action_digest=action_digest,
@@ -181,8 +200,21 @@ class ApprovalCoordinator:
             target_resource=target_resource
             if target_resource is not None
             else binding.target.resource,
+            target_tool_name=binding.target.tool_name,
+            target_tool_schema_version=binding.target.tool_schema_version,
+            action_preview=preview,
+            action_preview_partial=preview_partial,
             fail_closed_on_timeout=fail_closed_on_timeout,
         )
+        # Fail fast if the presented fields cannot be canonicalized: they
+        # are hashed into the input digest the approver attests to, so a
+        # non-JSON preview must surface here, not at the first vote.
+        try:
+            request.input_digest()
+        except (TypeError, ValueError) as exc:
+            raise ApprovalProtocolError(
+                f"action preview is not JSON-serializable: {exc}"
+            ) from exc
         self.store.save_request(request)
         return decision, request
 
