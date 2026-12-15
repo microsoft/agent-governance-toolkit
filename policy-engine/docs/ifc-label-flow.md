@@ -18,50 +18,6 @@ The model depends on complete host instrumentation. Uninstrumented paths, host s
 
 ## Check recall across sessions
 
-The [Python host contract](../sdk/python/tests/test_ifc_recall.py) uses the
-[IFC example manifest](../examples/ifc_agent/manifest.yaml). Run it from the
-repository root with the [local Python SDK](../../CONTRIBUTING.md#development-environment-setup),
-pytest and OPA on `PATH`. Requiring OPA makes a missing policy evaluator fail the run.
-
-```sh
-AGENT_CONTROL_REQUIRE_OPA=1 python -m pytest -q policy-engine/sdk/python/tests/test_ifc_recall.py
-```
-
-The writer stores the labels returned by an allowed archive operation alongside
-each report and its SHA-256 digest. A fresh session reads the report and checks
-the evidence before passing the same bytes to policy and tool. The confidential
-report can go to the trusted archive only. The separate public report can go to
-public egress. Missing or empty labels and replacement bytes under an unchanged
-public ID must stop release before either callback runs.
-
-The in-memory store survives session changes only. The test assumes a trusted
-digest and label record. It does not cover process restarts or tampering with
-both the content and its evidence.
-
-### Run against another host
-
-Create a sibling `test_my_host.py` and run the same command with that filename.
-Supply your own adapter in place of `MyHost`.
-
-```python
-import pytest
-from test_ifc_recall import RecallContract
-from my_adapter import MyHost
-
-
-class TestMyHost(RecallContract):
-    @pytest.fixture
-    def host(self):
-        return MyHost()
-```
-
-Each fixture starts with isolated storage. Implement `host.session()` to open
-a fresh session over that storage. Its `save(key, content, labels)` persists the
-bytes and their evidence. For fault injection, `host.corrupt(key, **changes)`
-replaces only the supplied field, preserving the original digest.
-
-Route `session.release(key, destination, policy, invoke)` through the host's
-actual recall path. Call `policy(destination, content, labels)` for verified
-data and `invoke(destination, content)` only on allow. Map outcomes to
-`allow`, the policy denial reason, `missing_labels` or `digest_mismatch`.
-The adapter should translate the host API and leave verification to the host.
+The [IFC example](../examples/ifc_agent/README.md#check-recall-across-sessions)
+shows how to test a host that restores labels for a report in a fresh session.
+The host verifies the report and its labels before asking ACS to evaluate the destination.

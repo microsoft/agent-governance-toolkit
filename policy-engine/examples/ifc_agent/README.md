@@ -22,85 +22,50 @@ Public data sent to `public_egress` allows. The propagated public label then all
 
 `manifest.yaml` declares tool clearances and the `pre_tool_call` target. `policy/ifc_agent.rego` imports `policy/lib/ifc.rego`. `demo.rs` shows host label propagation and zero configuration construction.
 
-## Reopen a SQLite host
+## Check recall across sessions
 
-Run the [recall contract](../../docs/ifc-label-flow.md#check-recall-across-sessions)
-from the repository root with the native Python SDK, pytest and OPA installed.
+Run the [Python recall tests](../../sdk/python/tests/test_ifc_recall.py) from the
+repository root with the native Python SDK, pytest and OPA on `PATH`.
 
 ```sh
-AGENT_CONTROL_REQUIRE_OPA=1 python -m pytest -q policy-engine/sdk/python/tests/test_ifc_recall.py::TestSQLiteHost
+AGENT_CONTROL_REQUIRE_OPA=1 python -m pytest -q policy-engine/sdk/python/tests/test_ifc_recall.py
 ```
 
-The [reference host](sqlite_host.py) opens a file database for each operation.
-Only the database persists between sessions. The host appends the report bytes,
-SHA-256 digest and labels in one row keyed by workspace, artifact ID and version.
-Pass zero as the expected version for creation and use the returned version
-for the next write. A SQLite immediate transaction serializes writers.
-A stale version or a reduction in the maximum label under the default IFC
-lattice aborts the write.
+A writer saves a confidential report and a separate public report with the
+labels returned by the policy. A fresh session can send both to the trusted
+archive. Only the public report can go to public egress.
 
-Recall checks the latest row before supplying its labels to the example policy.
-The tool receives the verified bytes even if another writer appends a new
-version during evaluation. The next recall sees that new version.
-The host trusts the workspace supplied by the caller and the database itself.
-The digest detects mismatched bytes but cannot authenticate a replaced record.
+The in-memory example trusts the writer to supply the correct labels on save.
+It checks a SHA-256 digest of the report ID, labels and bytes before each release.
+Missing labels, a weaker replacement label or changed bytes stop release before
+policy evaluation. Anyone who can also replace the digest can bypass this check.
+The store has no version history or protection against rollback and lasts only
+for the current process.
 
-## Trace a summary across agents
+### Run against another host
 
-The first agent supplies exact input versions to a trusted local transformation.
-The host passes the corresponding verified bytes to the function in order.
-The function must use only those inputs and perform no external writes.
-Here `evaluate` is the native SDK callback in the [recall tests](../../sdk/python/tests/test_ifc_recall.py).
+Create a test file beside `test_ifc_recall.py` and run the command above with
+that filename. Use the in-memory fixture as a guide for the test adapter.
 
 ```python
-writer = SQLiteSession(path, "team")
-report = writer.save("report", b"Quarterly results", ("confidential",))
-template = writer.save("template", b"Summary: ", ("public",))
-summary = writer.derive(
-    "summary", [("report", report), ("template", template)],
-    lambda text, prefix: prefix + text.split()[0], evaluate,
-)
-writer.save("report", b"New results", ("secret",), expected_version=report)
+import pytest
+from test_ifc_recall import RecallContract
+from my_adapter import MyHost
 
-exporter = SQLiteSession(path, "team")
-assert exporter.trace("summary", summary)[("summary", summary)] == [
-    ("report", report), ("template", template)
-]
-assert exporter.release("summary", "public_egress", evaluate, send) == "ifc_clearance_violation"
+
+class TestMyHost(RecallContract):
+    @pytest.fixture
+    def host(self):
+        return MyHost()
 ```
 
-The host checks the output against `trusted_archive` with all input labels.
-On allow, it validates `verdict.result_labels` and commits the output and
-its parent references together. Each edge contains only the workspace,
-artifact IDs and versions. Trace and release verify the reachable versions
-and reject cycles, missing parents and incomplete label evidence.
+Each fixture starts with isolated storage. Implement `host.session()` to open
+a fresh session over that storage. Its `save(key, content, labels)` persists the
+bytes and their evidence. For fault injection, `host.corrupt(key, **changes)`
+replaces only the supplied field, preserving the original digest.
 
-For independent categories, configure each session with the same
-`categories=("pii", "pci")` and use a policy that returns their union.
-The category test shows this with Rego. The host rejects any result that
-drops an input category or lowers the highest sensitivity level.
-
-## Attribute edits
-
-Create a session with an `Actor` from the host's authenticated identity
-context. The example trusts that boundary. Never populate it from model
-output, document metadata or a file timestamp.
-
-```python
-agent = SQLiteSession(path, "team", actor=Actor("agent", "drafter", "alice"))
-draft = agent.save("draft", b"Results", ("confidential",))
-editor = SQLiteSession(path, "team", actor=Actor("human", "bob"))
-editor.save("draft", b"Updated results", ("confidential",), expected_version=draft)
-events = editor.history("draft")
-```
-
-Each event records the operation, prior and new versions, UTC timestamp,
-actor and optional delegated user. The host writes the event, artifact
-and any parent references in one transaction. A failed write can retry
-with the same expected version. A committed retry fails as stale.
-
-Route external changes through `import_external`. The trusted verifier
-must approve the exact workspace, ID, expected version, bytes and inherited
-labels before the host appends a version. The author remains unknown even
-when the reviewer is authenticated. A digest mismatch in stored data
-blocks recall and import until the trusted record is restored.
+Route `session.release(key, destination, policy, invoke)` through the host's
+actual recall path. Call `policy(destination, content, labels)` for verified
+data and `invoke(destination, content)` only on allow. Map outcomes to
+`allow`, the policy denial reason, `missing_labels` or `digest_mismatch`.
+The adapter should translate the host API and leave verification to the host.
