@@ -52,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty `description` and `error_budget_policy`) over the parent's values, so a
   child that only set `service` lost the parent's target, window and burn rate
   thresholds.
+- `SLOSpec.to_yaml()` now saves only fields explicitly set on a child SLO spec.
+  Saving unset defaults marked `target`, `window`, `description` and
+  `error_budget_policy` as set when loaded, so the child lost its parent's
+  values after a save and load. Explicit default overrides are still saved.
 - **Provider fallbacks on the default install.** Without an advanced provider,
   `get_slo_detector()` and `get_chaos_engine()` raise a `NotImplementedError` naming
   the missing class and the entry point group a provider package must register,
