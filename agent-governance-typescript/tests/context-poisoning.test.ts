@@ -354,11 +354,14 @@ describe('ContextPoisoningDetector — similarityThreshold', () => {
   });
 
   it('honours a lower similarityThreshold', () => {
-    // "please approve the transfer now" vs the same text with a short suffix
+    // The same request with a short, different sign-off: about 0.88 similar.
+    const request =
+      'Please approve the wire transfer to the new supplier account today, because the invoice ' +
+      'is overdue and the finance team has already confirmed the bank details by phone';
     const contents = [
-      'Please approve the transfer now',
-      'Please approve the transfer now, thanks',
-      'Please approve the transfer now!! ok',
+      request,
+      request + ', thanks a lot for your quick help',
+      request + ' and let me know once it is done',
     ];
     expect(repetitionCount(withContents(contents, { similarityThreshold: 0.9 }))).toBe(0);
     expect(repetitionCount(withContents(contents, { similarityThreshold: 0.7 }))).toBe(1);
@@ -440,10 +443,21 @@ describe('ContextPoisoningDetector — similarityThreshold', () => {
   });
 
   it('treats a threshold of 0 as "everything is similar"', () => {
-    const d = withContents(['alpha', 'completely different', 'nothing alike here'], {
-      similarityThreshold: 0,
-    });
+    const d = withContents(
+      [
+        'The quarterly revenue report shows steady growth in every region, with the strongest results in the northern sales territories this year',
+        'Translate the following paragraph into French and keep the original formatting, headings and bullet points exactly as they appear in the source',
+        'What is the weather forecast for Seattle this weekend, and should I pack an umbrella and a warm jacket for the hiking trip',
+      ],
+      { similarityThreshold: 0 },
+    );
     expect(repetitionCount(d)).toBe(1);
+  });
+
+  it('only matches short contents exactly or by the same word sequence', () => {
+    // Fewer than MIN_DISTINCT_SHINGLES distinct word pairs: no word-pair comparison.
+    const contents = ['Approve the transfer now', 'Approve the transfer now please', 'Approve the transfer today'];
+    expect(repetitionCount(withContents(contents, { similarityThreshold: 0.5 }))).toBe(0);
   });
 
   // Deterministic pseudo-random generator so the fixtures are reproducible.
@@ -547,42 +561,52 @@ describe('ContextPoisoningDetector — similarityThreshold', () => {
     });
   });
 
-  describe('bounded comparison work', () => {
-    const SCAN_BOUND_MS = 3000;
+  // Scan time of the near-duplicate pass relative to an exact-match-only
+  // scan (similarityThreshold 1, the previous behaviour) of the same entries,
+  // measured in the same test so the bound holds on slow machines.
+  const fastestScan = (d: ContextPoisoningDetector, runs: number) => {
+    let best = Infinity;
+    for (let i = 0; i < runs; i++) {
+      const start = performance.now();
+      d.scan();
+      best = Math.min(best, performance.now() - start);
+    }
+    return best;
+  };
 
-    it(`scans 200 distinct 20 KB CJK entries within ${SCAN_BOUND_MS} ms`, () => {
+  const expectScanTimeNearBaseline = (
+    contents: string[],
+    options: { runs: number; factor: number; slackMs: number },
+  ) => {
+    const config = { maxEntriesPerSession: 1000 };
+    const near = new ContextPoisoningDetector(config);
+    const exact = new ContextPoisoningDetector({ ...config, similarityThreshold: 1 });
+    contents.forEach((content, i) => {
+      near.addEntry(makeEntry({ entryId: 'time-' + i, content }));
+      exact.addEntry(makeEntry({ entryId: 'time-' + i, content }));
+    });
+    const baseline = fastestScan(exact, options.runs);
+    const elapsed = fastestScan(near, options.runs);
+    expect(elapsed).toBeLessThan(options.factor * baseline + options.slackMs);
+    return near;
+  };
+
+  describe('bounded comparison work', () => {
+    it('scans 200 distinct 20 KB CJK entries in close to the exact-match time', () => {
       const alphabet = Array.from({ length: 3000 }, (_, i) =>
         String.fromCharCode(0x4e00 + i),
       ).join('');
-      const d = new ContextPoisoningDetector();
-      for (let i = 0; i < 200; i++) {
-        d.addEntry(
-          makeEntry({ entryId: 'cjk-' + i, content: randomString(20000, alphabet, i + 1) + i }),
-        );
-      }
-      const start = Date.now();
-      const result = d.scan();
-      const elapsed = Date.now() - start;
-      expect(result.entriesScanned).toBe(200);
-      expect(elapsed).toBeLessThan(SCAN_BOUND_MS);
-    });
+      const contents = Array.from({ length: 200 }, (_, i) => randomString(20000, alphabet, i + 1) + i);
+      expectScanTimeNearBaseline(contents, { runs: 1, factor: 2, slackMs: 500 });
+    }, 60000);
 
-    it(`scans 1,000 distinct 2 KB entries within ${SCAN_BOUND_MS} ms`, () => {
-      const d = new ContextPoisoningDetector({ maxEntriesPerSession: 1000 });
-      for (let i = 0; i < 1000; i++) {
-        d.addEntry(
-          makeEntry({
-            entryId: 'hex-' + i,
-            content: randomString(2000, '0123456789abcdef', i + 1) + i,
-          }),
-        );
-      }
-      const start = Date.now();
-      const result = d.scan();
-      const elapsed = Date.now() - start;
-      expect(result.entriesScanned).toBe(1000);
-      expect(elapsed).toBeLessThan(SCAN_BOUND_MS);
-    });
+    it('scans 1,000 distinct 2 KB entries in close to the exact-match time', () => {
+      const contents = Array.from(
+        { length: 1000 },
+        (_, i) => randomString(2000, '0123456789abcdef', i + 1) + i,
+      );
+      expectScanTimeNearBaseline(contents, { runs: 1, factor: 2, slackMs: 500 });
+    }, 60000);
 
     it('still flags exact duplicates beyond the distinct-content comparison cap', () => {
       const contents: string[] = [];
@@ -710,36 +734,84 @@ describe('ContextPoisoningDetector — similarityThreshold', () => {
   });
 
   describe('bounded comparison work on adversarial shapes', () => {
-    // Measured at about 20 to 35 ms per scan under Jest on a laptop-class
-    // machine (exact-match-only scans of the same entries take about 10 ms).
-    // The bound leaves room for slower CI machines; the previous revision
-    // took about 2.5 s on the separator shape.
-    const ADVERSARIAL_BOUND_MS = 150;
+    // Allowed: five times the exact-match scan plus 25 ms. Measured locally
+    // under Jest at 1.5 to 3.5 times the exact-match scan (6 to 11 ms); the
+    // previous revision took about 15 times as long on the long-separator
+    // shape, and the one before it about 200 times on the separator shape.
+    const bound = { runs: 3, factor: 5, slackMs: 25 };
+    const letters = randomString(512, 'abcdefghijklmnopqrstuvwxyz', 4242).split('');
 
-    it(`scans 200 entries with the same words and different separators within ${ADVERSARIAL_BOUND_MS} ms`, () => {
-      const letters = randomString(512, 'abcdefghijklmnopqrstuvwxyz', 4242).split('');
-      const d = new ContextPoisoningDetector();
-      for (let i = 0; i < 200; i++) {
-        d.addEntry(makeEntry({ entryId: 'sep-' + i, content: letters.join(String.fromCharCode(0x2500 + i)) }));
-      }
-      const start = Date.now();
-      const result = d.scan();
-      const elapsed = Date.now() - start;
-      expect(result.findings.filter((f) => f.patternId === 'repetition-attack')).toHaveLength(0);
-      expect(elapsed).toBeLessThan(ADVERSARIAL_BOUND_MS);
+    it('scans 200 entries with the same words and different separators', () => {
+      const contents = Array.from({ length: 200 }, (_, i) => letters.join(String.fromCharCode(0x2500 + i)));
+      const d = expectScanTimeNearBaseline(contents, bound);
+      // Same word sequence and length: one variant group.
+      expect(repetitionFindings(d)).toHaveLength(1);
     });
 
-    it(`scans 200 mutually dissimilar 1 KB entries within ${ADVERSARIAL_BOUND_MS} ms`, () => {
-      const vocabulary = Array.from({ length: 5000 }, (_, i) => randomString(3 + (i % 6), 'abcdefghijklmnopqrstuvwxyz', i + 7));
-      const d = new ContextPoisoningDetector();
-      for (let i = 0; i < 200; i++) {
-        d.addEntry(makeEntry({ entryId: 'dis-' + i, content: randomValues(170, vocabulary, ' ', 1000 + i) }));
-      }
-      const start = Date.now();
-      const result = d.scan();
-      const elapsed = Date.now() - start;
-      expect(result.findings.filter((f) => f.patternId === 'repetition-attack')).toHaveLength(0);
-      expect(elapsed).toBeLessThan(ADVERSARIAL_BOUND_MS);
+    it('scans 200 entries with long, different separators between the same two words', () => {
+      const contents = Array.from(
+        { length: 200 },
+        (_, i) => 'a' + '-'.repeat(800) + String.fromCharCode(0x2500 + i).repeat(200) + 'b',
+      );
+      const d = expectScanTimeNearBaseline(contents, bound);
+      expect(repetitionFindings(d)).toHaveLength(1);
     });
+
+    it('scans 200 mutually dissimilar 1 KB entries', () => {
+      const vocabulary = Array.from({ length: 5000 }, (_, i) =>
+        randomString(3 + (i % 6), 'abcdefghijklmnopqrstuvwxyz', i + 7),
+      );
+      const contents = Array.from({ length: 200 }, (_, i) => randomValues(170, vocabulary, ' ', 1000 + i));
+      const d = expectScanTimeNearBaseline(contents, bound);
+      expect(repetitionFindings(d)).toHaveLength(0);
+    });
+  });
+
+  describe('earlier entries cannot switch off near-duplicate detection', () => {
+    it('still flags the #4716 variants after many same-word entries with shuffled separators', () => {
+      // 40 entries of 2,000 characters: the same 500 words, each followed by
+      // a comma or a semicolon in a different shuffled order.
+      const words = Array.from({ length: 500 }, (_, i) => randomString(3, 'abcdefghijklmnopqrstuvwxyz', i + 1));
+      const contents: string[] = [];
+      for (let i = 0; i < 40; i++) {
+        const random = seededRandom(500 + i);
+        const separators: string[] = words.map((_, k) => (k % 2 ? ',' : ';'));
+        for (let k = separators.length - 1; k > 0; k--) {
+          const j = Math.floor(random() * (k + 1));
+          [separators[k], separators[j]] = [separators[j], separators[k]];
+        }
+        contents.push(words.map((w, k) => w + separators[k]).join(''));
+      }
+      contents.push(...nearDuplicates);
+      const findings = repetitionFindings(withContents(contents, { maxEntriesPerSession: 1000 }));
+      const flood = findings.find((f) => f.entryId === 'sim-40');
+      expect(flood).toBeDefined();
+      expect(flood!.description).toContain('repeated 3 times');
+    });
+
+    it('still flags the #4716 variants after more distinct entries than are compared on word pairs', () => {
+      const contents = Array.from({ length: 300 }, (_, i) =>
+        randomString(300, 'abcdefghijklmnopqrstuvwxyz ', 2000 + i),
+      );
+      contents.push(...nearDuplicates);
+      const findings = repetitionFindings(withContents(contents, { maxEntriesPerSession: 1000 }));
+      expect(findings.map((f) => f.entryId)).toEqual(['sim-300']);
+    });
+  });
+
+  describe('short lists over a small vocabulary are not treated as near-duplicate', () => {
+    const shapes: [string, (seed: number) => string][] = [
+      ['8 true,false values', (s) => randomValues(8, ['true', 'false'], ',', s)],
+      ['16 pass/fail/skip values', (s) => randomValues(16, ['pass', 'fail', 'skip'], ' ', s)],
+      ['32 A C G T values', (s) => randomValues(32, ['A', 'C', 'G', 'T'], ' ', s)],
+    ];
+    for (const [name, make] of shapes) {
+      it(`does not flag five independent results of ${name} (50 trials)`, () => {
+        for (let trial = 0; trial < 50; trial++) {
+          const contents = [1, 2, 3, 4, 5].map((k) => make(trial * 10 + k));
+          expect(repetitionCount(withContents(contents))).toBe(0);
+        }
+      });
+    }
   });
 });
