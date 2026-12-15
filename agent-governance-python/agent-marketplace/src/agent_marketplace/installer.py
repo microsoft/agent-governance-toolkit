@@ -434,14 +434,14 @@ class PluginInstaller:
             dest = self._plugins_dir / dep_name
             if dest.exists():
                 installed = load_manifest(dest / MANIFEST_FILENAME)
-                if installed.version not in requirement.specifier:
+                if requirement.specifier and installed.version not in requirement.specifier:
                     raise MarketplaceError(
                         f"Installed dependency {dep_name}@{installed.version} does not "
                         f"satisfy {requirement.specifier}"
                     )
                 continue
             dependency = self._registry.get_plugin(
-                dep_name, version_specifier=requirement.specifier
+                dep_name, version_specifier=requirement.specifier or None
             )
             self.install(dep_name, dependency.version, verify=verify, _seen=_seen)
 

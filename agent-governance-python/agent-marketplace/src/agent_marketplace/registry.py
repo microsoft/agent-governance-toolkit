@@ -141,7 +141,9 @@ class PluginRegistry:
     ) -> PluginManifest:
         """Retrieve a specific plugin manifest.
 
-        When *version* is ``None`` the latest version (highest semver) is returned.
+        Return the highest version matching *version_specifier*, or the latest
+        version when no constraints are given. An exact *version* must also
+        satisfy any supplied constraints.
 
         Args:
             name: Plugin name.
@@ -158,7 +160,7 @@ class PluginRegistry:
             if name not in self._plugins:
                 raise MarketplaceError(f"Plugin not found: {name}")
             versions = self._plugins[name]
-            if version_specifier is not None:
+            if version_specifier:
                 matching = [
                     v for v in version_specifier.filter(versions)
                     if version is None or v == version
