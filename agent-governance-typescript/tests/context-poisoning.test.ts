@@ -710,9 +710,11 @@ describe('ContextPoisoningDetector — similarityThreshold', () => {
   });
 
   describe('bounded comparison work on adversarial shapes', () => {
-    // Measured locally at about 35 to 65 ms per scan; the bound leaves room for
-    // slower CI machines but would catch a return to per-pair rebuilding.
-    const ADVERSARIAL_BOUND_MS = 250;
+    // Measured at about 20 to 35 ms per scan under Jest on a laptop-class
+    // machine (exact-match-only scans of the same entries take about 10 ms).
+    // The bound leaves room for slower CI machines; the previous revision
+    // took about 2.5 s on the separator shape.
+    const ADVERSARIAL_BOUND_MS = 150;
 
     it(`scans 200 entries with the same words and different separators within ${ADVERSARIAL_BOUND_MS} ms`, () => {
       const letters = randomString(512, 'abcdefghijklmnopqrstuvwxyz', 4242).split('');

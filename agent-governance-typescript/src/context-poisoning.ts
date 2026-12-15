@@ -613,7 +613,8 @@ export class ContextPoisoningDetector {
     if (pa.sequenceHash === pb.sequenceHash) {
       return ContextPoisoningDetector.separatorSimilarity(contents, profiles, i, j, threshold, separators);
     }
-    if ((2 * Math.min(pa.distinct, pb.distinct)) / (pa.distinct + pb.distinct) < threshold) {
+    const fewer = pa.distinct < pb.distinct ? pa.distinct : pb.distinct;
+    if ((2 * fewer) / (pa.distinct + pb.distinct) < threshold) {
       return 0;
     }
     const k = ContextPoisoningDetector.SKETCH_SIZE;
@@ -623,7 +624,8 @@ export class ContextPoisoningDetector {
     if (head < threshold) return head;
     const tail = ContextPoisoningDetector.sketchDice(pa.tail, pb.tail, Infinity, threshold);
     if (tail < threshold) return tail;
-    return Math.min(whole, head, tail);
+    const lower = whole < head ? whole : head;
+    return lower < tail ? lower : tail;
   }
 
   /**
@@ -634,7 +636,7 @@ export class ContextPoisoningDetector {
    * cannot lift the estimate to the threshold.
    */
   private static sketchDice(a: Uint32Array, b: Uint32Array, k: number, threshold: number): number {
-    const unionSize = Math.min(k, a.length + b.length);
+    const unionSize = a.length + b.length < k ? a.length + b.length : k;
     // Smallest Jaccard estimate that still reaches the threshold as a Dice score.
     const neededJaccard = threshold / (2 - threshold);
     let i = 0;
@@ -686,7 +688,8 @@ export class ContextPoisoningDetector {
     const b = ContextPoisoningDetector.separatorIds(contents[j], profiles[j].words, j, separators);
     // Same sequence hash but a different number of words: a hash collision.
     if (a.length !== b.length) return 0;
-    const longer = Math.max(contents[i].length, contents[j].length);
+    const longer =
+      contents[i].length > contents[j].length ? contents[i].length : contents[j].length;
     if (longer === 0) return 1;
     const allowed = (1 - threshold) * longer;
     // Every separator that differs costs at least 1, and at least half the
@@ -704,7 +707,8 @@ export class ContextPoisoningDetector {
       } else if (x >= ha.ids.length || hb.ids[y] < ha.ids[x]) {
         unmatched += hb.counts[y++];
       } else {
-        unmatched += Math.abs(ha.counts[x++] - hb.counts[y++]);
+        const difference = ha.counts[x++] - hb.counts[y++];
+        unmatched += difference < 0 ? -difference : difference;
       }
       if (unmatched / 2 > allowed) return 0;
     }
@@ -782,7 +786,8 @@ export class ContextPoisoningDetector {
    * an upper bound on the edit distance otherwise, and constant memory.
    */
   private static gapDistance(a: string, b: string): number {
-    const shorter = Math.min(a.length, b.length);
+    const shorter = a.length < b.length ? a.length : b.length;
+    const longer = a.length < b.length ? b.length : a.length;
     let prefix = 0;
     while (prefix < shorter && a[prefix] === b[prefix]) prefix++;
     let suffix = 0;
@@ -792,7 +797,16 @@ export class ContextPoisoningDetector {
     ) {
       suffix++;
     }
-    return Math.max(a.length, b.length) - prefix - suffix;
+    return longer - prefix - suffix;
+  }
+
+  /**
+   * 32-bit multiplication modulo 2^32, as Math.imul. Written out because
+   * calls to Math.imul are much slower than plain arithmetic in some
+   * sandboxed contexts, Jest's test environment among them.
+   */
+  private static mul32(a: number, b: number): number {
+    return ((a & 0xffff) * b + ((((a >>> 16) * b) & 0xffff) << 16)) | 0;
   }
 
   /** FNV-1a over UTF-16 code units. */
@@ -800,15 +814,15 @@ export class ContextPoisoningDetector {
     let h = 0x811c9dc5;
     for (let i = 0; i < text.length; i++) {
       h ^= text.charCodeAt(i);
-      h = Math.imul(h, 0x01000193);
+      h = ContextPoisoningDetector.mul32(h, 0x01000193);
     }
     return h >>> 0;
   }
 
   private static mixHashes(h1: number, h2: number): number {
-    let x = Math.imul(h1 ^ 0x9e3779b9, 0x85ebca6b) ^ h2;
-    x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
-    x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
+    let x = ContextPoisoningDetector.mul32(h1 ^ 0x9e3779b9, 0x85ebca6b) ^ h2;
+    x = ContextPoisoningDetector.mul32(x ^ (x >>> 16), 0x7feb352d);
+    x = ContextPoisoningDetector.mul32(x ^ (x >>> 15), 0x846ca68b);
     return (x ^ (x >>> 16)) >>> 0;
   }
 
