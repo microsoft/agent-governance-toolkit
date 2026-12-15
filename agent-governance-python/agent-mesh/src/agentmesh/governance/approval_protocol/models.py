@@ -109,7 +109,16 @@ class PolicyDecisionRecord:
 
 @dataclass
 class ApprovalRequest:
-    """A pending approval request bound to one action digest."""
+        """A pending approval request bound to one action digest.
+
+    ``target_tool_name`` and ``target_tool_schema_version`` identify the tool
+    the binding commits to, so an approver sees what will run rather than
+    only the operation kind (issue #4363). ``action_preview`` optionally
+    carries the binding's parameters (or a caller-chosen projection of
+    them) for display; ``action_preview_partial`` is True when the preview
+    is not the full parameter set, in which case the preview alone cannot
+    be used to recompute the action digest.
+    """
 
     policy_decision_id: str
     action_digest: str
@@ -121,6 +130,10 @@ class ApprovalRequest:
     expires_at: datetime
     subject_id: Optional[str] = None
     target_resource: Optional[str] = None
+    target_tool_name: Optional[str] = None
+    target_tool_schema_version: Optional[str] = None
+    action_preview: Optional[dict[str, Any]] = None
+    action_preview_partial: bool = False
     fail_closed_on_timeout: bool = True
     status: ApprovalStatus = ApprovalStatus.PENDING
     approval_request_id: str = field(default_factory=lambda: _new_id("ar"))
@@ -136,6 +149,10 @@ class ApprovalRequest:
             "subject_id": self.subject_id,
             "operation": self.operation,
             "target_resource": self.target_resource,
+            "target_tool_name": self.target_tool_name,
+            "target_tool_schema_version": self.target_tool_schema_version,
+            "action_preview": self.action_preview,
+            "action_preview_partial": self.action_preview_partial,
             "policy_version": self.policy_version,
             "approval_chain_id": self.approval_chain_id,
             "approval_chain_version": self.approval_chain_version,
