@@ -379,8 +379,12 @@ export class ContextPoisoningDetector {
    * similarityThreshold similar to, or starts a new cluster, so a run of
    * entries that are each similar to the next is not chained together.
    *
-   * Two contents with the same word sequence (they differ only in punctuation
-   * or spacing) score min(length) / max(length). Other contents are compared
+   * Two contents with the same word sequence, whatever their punctuation or
+   * spacing, are treated as variants and score min(length) / max(length). For
+   * example, `if (x) allow()`, `if (!x) allow()` and `if (x) allow();` are
+   * reported as variants, as are `-5`, `5` and `+5` after the same words, and
+   * variants of equal length are grouped at every threshold below 1. Only a
+   * threshold of 1 turns this off. Other contents are compared
    * through fixed-size profiles (see buildSimilarityProfile), only if both
    * have enough distinct word pairs and only for the first
    * MAX_SIMILARITY_CONTENTS distinct contents. The same-word-sequence check
@@ -418,6 +422,8 @@ export class ContextPoisoningDetector {
         let joined = -1;
         const sameWords = p.wordCount > 0 ? repsByWords.get(p.sequenceHash) : undefined;
         for (const rep of sameWords ?? []) {
+          // The sequence hash is 32 bits, so compare the words on a hash match.
+          if (!ContextPoisoningDetector.haveSameWords(contents[i], contents[rep])) continue;
           const a = contents[i].length;
           const b = contents[rep].length;
           if ((a < b ? a / b : b / a) >= threshold) {
@@ -455,7 +461,11 @@ export class ContextPoisoningDetector {
     });
 
     const position = new Map<ContextEntry, number>();
-    entries.forEach((e, i) => position.set(e, i));
+    // Keep the first position, so an entry object added more than once is
+    // reported on its first occurrence.
+    entries.forEach((e, i) => {
+      if (!position.has(e)) position.set(e, i);
+    });
 
     for (const duplicates of clusters.values()) {
       if (duplicates.length >= 3) {
@@ -574,6 +584,16 @@ export class ContextPoisoningDetector {
       wordCount,
       eligible: distinct >= ContextPoisoningDetector.MIN_DISTINCT_SHINGLES && distinct * 2 >= count,
     };
+  }
+
+  /**
+   * True when two contents have the same sequence of words (runs of letters or
+   * digits), read from the contents themselves so no word arrays are kept.
+   */
+  private static haveSameWords(a: string, b: string): boolean {
+    const wordsA = a.match(ContextPoisoningDetector.WORD_PATTERN) ?? [];
+    const wordsB = b.match(ContextPoisoningDetector.WORD_PATTERN) ?? [];
+    return wordsA.length === wordsB.length && wordsA.every((word, i) => word === wordsB[i]);
   }
 
   /** Insert a hash into a sorted bottom-k sketch holding size values; returns the new size. */

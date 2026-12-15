@@ -377,6 +377,24 @@ describe('ContextPoisoningDetector — similarityThreshold', () => {
       similarityThreshold: 1,
     });
     expect(repetitionCount(d)).toBe(1);
+
+    // The same entry object added at positions 0 and 2, with an equal entry
+    // between: the finding is reported on the first occurrence.
+    const repeated = makeEntry({ entryId: 'first-occurrence', content: 'same text here' });
+    const again = new ContextPoisoningDetector({ similarityThreshold: 1 });
+    again.addEntry(repeated);
+    again.addEntry(makeEntry({ entryId: 'between', content: 'same text here' }));
+    again.addEntry(repeated);
+    const findings = again.scan().findings.filter((f) => f.patternId === 'repetition-attack');
+    expect(findings).toHaveLength(1);
+    expect(findings[0].entryId).toBe('first-occurrence');
+  });
+
+  it('does not group unrelated contents whose word-sequence hashes collide', () => {
+    // 'gvlps' and 'yomze' have the same 32-bit FNV-1a hash. cspell:ignore gvlps yomze
+    for (const similarityThreshold of [0.9, 0.5]) {
+      expect(repetitionCount(withContents(['gvlps', 'gvlps', 'yomze'], { similarityThreshold }))).toBe(0);
+    }
   });
 
   it('does not flag distinct, non-similar entries', () => {
