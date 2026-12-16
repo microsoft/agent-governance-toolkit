@@ -1,5 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
+import random
+import re
+
 import pytest
 from agent_rag_governance.content_scanner import ContentScanner
 
@@ -313,3 +316,130 @@ class TestContextCuedSSN:
     def test_cued_bare_ssn_passes_without_pii_policy(self):
         result = ContentScanner(["block_injections"]).scan(["SSN: 745102386"])[0]
         assert result.blocked is False
+
+
+class TestCreditCardForms:
+    """Regression: the credit-card pattern matched only an unbroken digit
+    run with ``\\b`` anchors, so the way cards are usually written (groups
+    split by spaces or dashes) and card numbers glued to ``_`` passed the
+    scanner."""
+
+    def setup_method(self):
+        self.scanner = ContentScanner(["block_pii"])
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Card on file: 4111 1111 1111 1111",
+            "Card on file: 4111-1111-1111-1111",
+            "Card on file: 5555 5555 5555 4444",
+            "Card on file: 2221-0000-0000-0009",
+            "Card on file: 6011 1111 1111 1117",
+            "Card on file: 3782 822463 10005",
+            "Card on file: 3782-822463-10005",
+            "card_4111111111111111",
+            "card=4111111111111111_old",
+            "Card on file: ４１１１ １１１１ １１１１ １１１１",
+        ],
+    )
+    def test_grouped_or_underscore_card_blocked(self, text):
+        result = self.scanner.scan([text])[0]
+        assert result.blocked is True
+        assert result.category == "pii"
+        assert result.pattern_matched == "credit card number"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Order 1234 5678 9012 3456",
+            "Amounts: 4111 1111 1111",
+            "Room 4111 floor 1111",
+            "ref4111111111111111",
+            "4111111111111111x",
+            "41111111111111111",
+        ],
+    )
+    def test_non_card_digit_groups_pass(self, text):
+        result = self.scanner.scan([text])[0]
+        assert result.blocked is False, f"Should not block: {text}"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Grouped, with a card prefix and length, but the Luhn
+            # checksum fails.
+            "Order #4111-2222-3333-4444",
+            "qty 5100 5200 5300 5400",
+            # A grouped card-shaped window inside a longer grouped number.
+            "IBAN NL91 4170 5432 1000 1234 56",
+            "Account 4111-1111-1111-1111-01",
+            "Account 1234 4111 1111 1111 1111",
+            "Account 12-4111-1111-1111-1111",
+        ],
+    )
+    def test_non_card_numbers_with_card_shape_pass(self, text):
+        result = self.scanner.scan([text])[0]
+        assert result.blocked is False, f"Should not block: {text}"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Card 4111 1111 1111 1111 exp 12/27",
+            "Card 4111 1111 1111 1111 12/27 cvv 123",
+            "Card 3782 822463 10005 123",
+            "Card: 4111-1111-1111-1111.",
+            "Order #4111-2222-3333-4444, card 5555 5555 5555 4444",
+            # A grouped card followed by a four-digit year or code.
+            "Card 4111 1111 1111 1111 2027",
+            "Card 3782 822463 10005 1234",
+        ],
+    )
+    def test_card_next_to_expiry_or_other_numbers_blocked(self, text):
+        result = self.scanner.scan([text])[0]
+        assert result.blocked is True, f"Should block: {text}"
+        assert result.pattern_matched == "credit card number"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Unbroken digit runs are blocked as on main: no checksum, and
+            # the numbers around them do not matter.
+            "Card on file: 4111111111111112",
+            "4111111111111111 2027",
+            "4111111111111111 0000",
+            "4111111111111111-1",
+            "378282246310005 1234",
+            "zip 98052 4111111111111111",
+            "id 7-4111111111111111",
+        ],
+    )
+    def test_unbroken_card_blocked_as_on_main(self, text):
+        result = self.scanner.scan([text])[0]
+        assert result.blocked is True, f"Should block: {text}"
+        assert result.pattern_matched == "credit card number"
+
+    def test_blocks_everything_the_word_boundary_pattern_blocked(self):
+        """Every text the old ``\\b`` pattern matched is still blocked."""
+        old_pattern = re.compile(
+            r"\b(?:"
+            r"4[0-9]{12}(?:[0-9]{3})?"
+            r"|5[1-5][0-9]{14}"
+            r"|2(?:2(?:2[1-9]|[3-9][0-9])|[3-6][0-9]{2}|7(?:[01][0-9]|20))[0-9]{12}"
+            r"|3[47][0-9]{13}"
+            r"|6(?:011|5[0-9]{2})[0-9]{12}"
+            r")\b"
+        )
+        rng = random.Random(4731)
+        prefixes = ["4", "51", "55", "2221", "2720", "34", "37", "6011", "65"]
+        pieces = [" ", "-", "_", "x", " 2027", "-1", "7-", "zip 98052 "]
+        checked = 0
+        for _ in range(3000):
+            digits = rng.choice(prefixes) + "".join(
+                rng.choice("0123456789") for _ in range(rng.randint(10, 16))
+            )
+            text = rng.choice(pieces) + digits + rng.choice(pieces)
+            if old_pattern.search(text):
+                checked += 1
+                result = self.scanner.scan([text])[0]
+                assert result.blocked is True, f"Should block: {text}"
+        assert checked > 100
