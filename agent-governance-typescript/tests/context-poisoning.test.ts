@@ -783,6 +783,16 @@ describe('ContextPoisoningDetector — similarityThreshold', () => {
       const d = expectScanTimeNearBaseline(contents, bound);
       expect(repetitionFindings(d)).toHaveLength(0);
     });
+
+    it('scans 200 entries of the same 500 words, each padded with more trailing dots', () => {
+      // Allowed: 2.5 times the exact-match scan plus 25 ms. Each entry is
+      // longer than the previous one, so most pairs of same-word contents fail
+      // the length-ratio check and must not have their words compared.
+      const words = Array.from({ length: 500 }, (_, i) => randomString(3 + (i % 5), 'abcdefghijklmnopqrstuvwxyz', i + 1));
+      const base = words.join(' ');
+      const contents = Array.from({ length: 200 }, (_, i) => base + '.'.repeat(i * 400));
+      expectScanTimeNearBaseline(contents, { runs: 3, factor: 2.5, slackMs: 25 });
+    }, 60000);
   });
 
   describe('earlier entries cannot switch off near-duplicate detection', () => {

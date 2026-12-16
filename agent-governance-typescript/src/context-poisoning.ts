@@ -422,11 +422,12 @@ export class ContextPoisoningDetector {
         let joined = -1;
         const sameWords = p.wordCount > 0 ? repsByWords.get(p.sequenceHash) : undefined;
         for (const rep of sameWords ?? []) {
-          // The sequence hash is 32 bits, so compare the words on a hash match.
-          if (!ContextPoisoningDetector.haveSameWords(contents[i], contents[rep])) continue;
+          // Check the length ratio first, so the words are compared only when it passes.
           const a = contents[i].length;
           const b = contents[rep].length;
-          if ((a < b ? a / b : b / a) >= threshold) {
+          if ((a < b ? a / b : b / a) < threshold) continue;
+          // The sequence hash is 32 bits, so compare the words on a hash match.
+          if (ContextPoisoningDetector.haveSameWords(contents[i], contents[rep])) {
             joined = rep;
             break;
           }
