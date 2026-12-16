@@ -111,7 +111,8 @@ _PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         # ``(?![A-Za-z0-9])`` anchors rather than ``\b`` so a card number
         # glued to ``_`` is still detected, as for the SSN pattern above.
         # Otherwise this blocks exactly what the ``\b`` version blocked:
-        # no checksum, and any text may come before or after it.
+        # no checksum, and any text other than a letter or digit may come
+        # before or after it.
         re.compile(
             r"(?<![A-Za-z0-9])(?:"
             r"4[0-9]{12}(?:[0-9]{3})?"
