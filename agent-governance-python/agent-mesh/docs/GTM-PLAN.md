@@ -99,13 +99,11 @@ pip install agent-os-kernel[nexus,iatp]
 ### 30-Day Targets
 - [ ] 500 GitHub stars (combined repos)
 - [ ] 100 PyPI downloads/week
-- [ ] 50 Discord members
 - [ ] 1 design partner signed
 
 ### 90-Day Targets
 - [ ] 2,000 GitHub stars
 - [ ] 1,000 PyPI downloads/week
-- [ ] 500 Discord members
 - [ ] 3 enterprise pilots
 - [ ] 1 published case study
 
@@ -123,7 +121,6 @@ pip install agent-os-kernel[nexus,iatp]
 - [x] PyPI package builds verified
 - [ ] Launch blog post drafted
 - [ ] Social media posts prepared
-- [ ] Discord server set up
 - [ ] Email to early supporters drafted
 
 ### Launch Day (T-0)
@@ -147,7 +144,6 @@ pip install agent-os-kernel[nexus,iatp]
 |----------|---------|--------|
 | PyPI account | Package publishing | ✅ Ready |
 | GitHub org | Repository hosting | ✅ Ready |
-| Discord server | Community | ⏳ Needed |
 | Landing page | Marketing | ⏳ Needed |
 | Analytics | Track adoption | ⏳ Needed |
 

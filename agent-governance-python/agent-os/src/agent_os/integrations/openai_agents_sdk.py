@@ -31,6 +31,7 @@ Features
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -228,6 +229,33 @@ class OpenAIAgentsKernel(BaseIntegration):
 # =====================================================================
 # GovernanceRunHooks — Native RunHooks Implementation
 # =====================================================================
+
+
+def _tool_call_args(context: Any, tool: Any) -> dict[str, Any]:
+    """Return the arguments the model supplied for a tool call.
+
+    The SDK passes them on ``ToolContext.tool_arguments``: a JSON object for
+    function tools, raw text for custom tools. Raw text, and anything that is
+    not a JSON object, is kept under ``input`` so policy still sees it.
+    """
+    raw = getattr(context, "tool_arguments", None)
+    if not isinstance(raw, str):
+        legacy = getattr(tool, "args", None)
+        return dict(legacy) if legacy else {}
+    if getattr(tool, "type", None) == "custom":
+        return {"input": raw}
+    if not raw:
+        return {}
+    try:
+        args = json.loads(raw)
+    except ValueError:
+        return {"input": raw}
+    return args if isinstance(args, dict) else {"input": raw}
+
+
+def _tool_call_id(context: Any, count: int) -> str:
+    call_id = getattr(context, "tool_call_id", None)
+    return call_id if isinstance(call_id, str) and call_id else f"openai-agents-{count}"
 
 
 _HooksBase: type = _SDKRunHooks if _SDKRunHooks is not None else object
@@ -444,9 +472,7 @@ class GovernanceRunHooks(_HooksBase):  # type: ignore[misc]
         ctx = self._kernel._get_or_create_context(agent_name)
 
         self._kernel._tool_call_count += 1
-        tool_args = {}
-        if hasattr(tool, "args"):
-            tool_args = dict(tool.args) if tool.args else {}
+        tool_args = _tool_call_args(context, tool)
 
         trusted_skill_sources = self._kernel.trusted_sources(
             *self._kernel.trusted_sources_from_attrs(tool),
@@ -468,7 +494,7 @@ class GovernanceRunHooks(_HooksBase):  # type: ignore[misc]
             ctx,
             tool_name=tool_name,
             args=tool_args,
-            call_id=f"openai-agents-{self._kernel._tool_call_count}",
+            call_id=_tool_call_id(context, self._kernel._tool_call_count),
         )
         if not evaluation.permits_unchanged:
             raise evaluation.to_policy_violation(PolicyViolationError)
@@ -515,9 +541,9 @@ class GovernanceRunHooks(_HooksBase):  # type: ignore[misc]
         evaluation = self._kernel._adapter_runtime.evaluate_post_tool_call(
             ctx,
             tool_name=tool_name,
-            args={},
+            args=_tool_call_args(context, tool),
             result=result,
-            call_id=f"openai-agents-{self._kernel._tool_call_count}",
+            call_id=_tool_call_id(context, self._kernel._tool_call_count),
         )
         if not evaluation.permits_unchanged:
             raise evaluation.to_policy_violation(PolicyViolationError)
