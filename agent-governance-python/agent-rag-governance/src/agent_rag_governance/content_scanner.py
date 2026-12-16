@@ -100,35 +100,51 @@ _PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         "SSN",
     ),
+    (
+        # Credit-card BINs:
+        #   Visa            4 followed by 12 or 15 digits
+        #   Mastercard      51-55 followed by 14 digits (legacy 5-series)
+        #   Mastercard      2221-2720 followed by 12 digits (2-series)
+        #   Amex            34 or 37 followed by 13 digits
+        #   Discover        6011 or 65xx followed by 12 digits
+        # An unbroken digit run. Use ``(?<![A-Za-z0-9])`` /
+        # ``(?![A-Za-z0-9])`` anchors rather than ``\b`` so a card number
+        # glued to ``_`` is still detected, as for the SSN pattern above.
+        # Otherwise this blocks exactly what the ``\b`` version blocked:
+        # no checksum, and any text may come before or after it.
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:"
+            r"4[0-9]{12}(?:[0-9]{3})?"
+            r"|5[1-5][0-9]{14}"
+            r"|2(?:2(?:2[1-9]|[3-9][0-9])|[3-6][0-9]{2}|7(?:[01][0-9]|20))[0-9]{12}"
+            r"|3[47][0-9]{13}"
+            r"|6(?:011|5[0-9]{2})[0-9]{12}"
+            r")(?![A-Za-z0-9])"
+        ),
+        "credit card number",
+    ),
 ]
 
-# Credit-card BINs:
-#   Visa            4 followed by 12 or 15 digits
-#   Mastercard      51-55 followed by 14 digits (legacy 5-series)
-#   Mastercard      2221-2720 followed by 12 digits (2-series)
-#   Amex            34 or 37 followed by 13 digits
-#   Discover        6011 or 65xx followed by 12 digits
-# Cards are usually written in groups, so the 16-digit forms accept
-# an optional space or dash after each group of four (4-4-4-4) and
-# Amex accepts its 4-6-5 grouping. Use ``(?<![A-Za-z0-9])`` /
-# ``(?![A-Za-z0-9])`` anchors rather than ``\b`` so a card number
-# glued to ``_`` is still detected, as for the SSN pattern above.
-# A match must not continue a longer grouped number: it may not follow
-# a digit and a space or dash, and it may not be followed by a dash and
-# a digit or by a space and another group of four digits (an IBAN, an
-# order id). A space and 1 to 3 digits after it (an expiry date or CVV)
-# is still allowed. Each match must also pass the Luhn checksum, see
-# ``_luhn_valid``.
-_CREDIT_CARD_PATTERN = re.compile(
+# Card numbers written in groups: the 16-digit forms with a space or
+# dash after a group of four (4-4-4-4), and Amex in its 4-6-5 grouping.
+# Same prefixes and lengths as the unbroken pattern above. Grouped
+# digits are common in text that is not a card (order ids, IBANs,
+# quantities), so a grouped match is blocked only if it passes the Luhn
+# checksum (see ``_luhn_valid``), and it may not be the middle of a
+# longer grouped number: it may not follow a digit and a space or dash
+# (every card-shaped window inside an IBAN follows its country code and
+# check digits), and it may not be followed by a dash and a digit
+# (``4111-1111-1111-1111-01``). A space and more digits after it, such
+# as an expiry year or an Amex code, does not stop a match.
+_GROUPED_CREDIT_CARD_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?<![0-9][ -])(?:"
     r"(?:4[0-9]{3}"
     r"|5[1-5][0-9]{2}"
     r"|2(?:2(?:2[1-9]|[3-9][0-9])|[3-6][0-9]{2}|7(?:[01][0-9]|20))"
     r"|6(?:011|5[0-9]{2})"
     r")(?:[ -]?[0-9]{4}){3}"
-    r"|4[0-9]{12}"
     r"|3[47][0-9]{2}[ -]?[0-9]{6}[ -]?[0-9]{5}"
-    r")(?![A-Za-z0-9])(?!-[0-9])(?! [0-9]{4})"
+    r")(?![A-Za-z0-9])(?!-[0-9])"
 )
 
 
@@ -227,7 +243,7 @@ class ContentScanner:
                         category="pii",
                         pattern_matched=description,
                     )
-            for match in _CREDIT_CARD_PATTERN.finditer(normalised):
+            for match in _GROUPED_CREDIT_CARD_PATTERN.finditer(normalised):
                 if _luhn_valid(match.group()):
                     return ScanResult(
                         chunk_index=index,
