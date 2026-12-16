@@ -210,8 +210,11 @@ class DetectionConfig:
     """Configuration for the prompt injection detector.
 
     Attributes:
-        sensitivity: Detection mode — ``"strict"``, ``"balanced"``, or
-            ``"permissive"``.
+        sensitivity: Detection mode. Must name a level defined in the
+            detector's ``PromptInjectionConfig`` (``sensitivity_thresholds``
+            and ``sensitivity_min_threat``); the defaults are ``"strict"``,
+            ``"balanced"`` and ``"permissive"``. ``PromptInjectionDetector``
+            rejects unknown levels.
         custom_patterns: Additional compiled regex patterns to check.
         blocklist: Exact strings that always trigger detection.
         allowlist: Substrings that suppress *individual matched patterns*
@@ -495,6 +498,9 @@ class PromptInjectionDetector:
         self._config = config or DetectionConfig()
         self._injection_config = injection_config or PromptInjectionConfig()
         self._compile_injection_patterns()
+        # Reject an unknown sensitivity level up front instead of silently
+        # running with the balanced defaults.
+        self._sensitivity_settings()
         # Bounded ring buffer — unbounded list grew without limit on
         # long-running deployments. 10k entries is enough headroom for
         # any reasonable analysis window; older entries roll off.
@@ -554,6 +560,33 @@ class PromptInjectionDetector:
                     self._sensitivity_min_threat[k] = ThreatLevel(v)
                 except ValueError:
                     self._sensitivity_min_threat[k] = ThreatLevel.LOW
+
+    def _sensitivity_settings(self) -> tuple[float, ThreatLevel]:
+        """Return the confidence threshold and minimum threat level for the
+        configured sensitivity.
+
+        Levels come from the loaded ``PromptInjectionConfig``, so custom levels
+        defined in YAML are accepted. An unknown level, or one that is missing
+        from either map, raises ``ValueError``. This runs at construction and
+        again on every detection, so a sensitivity changed after construction
+        is also checked; ``detect()`` then fails closed.
+        """
+        sensitivity = self._config.sensitivity
+        if (
+            sensitivity not in self._sensitivity_thresholds
+            or sensitivity not in self._sensitivity_min_threat
+        ):
+            known = sorted(
+                set(self._sensitivity_thresholds) & set(self._sensitivity_min_threat)
+            )
+            raise ValueError(
+                f"Unknown sensitivity {sensitivity!r}; configured levels: "
+                f"{', '.join(known) or 'none'}"
+            )
+        return (
+            self._sensitivity_thresholds[sensitivity],
+            self._sensitivity_min_threat[sensitivity],
+        )
 
     # -- public API ---------------------------------------------------------
 
@@ -663,12 +696,7 @@ class PromptInjectionDetector:
                 ))
 
         # Apply sensitivity filter
-        threshold = self._sensitivity_thresholds.get(
-            self._config.sensitivity, 0.5,
-        )
-        min_threat = self._sensitivity_min_threat.get(
-            self._config.sensitivity, ThreatLevel.LOW,
-        )
+        threshold, min_threat = self._sensitivity_settings()
 
         # Filter findings by sensitivity
         filtered = [
