@@ -1,6 +1,6 @@
 ---
 title: Action-Bound, Fail-Closed Approval Protocol
-last_reviewed: 2026-12-15
+last_reviewed: 2026-09-06
 owner: agt-maintainers
 ---
 
@@ -176,13 +176,16 @@ entry_digest: sha256:...
 SHA-256 over JCS. Entries are append-only and link through
 `previous_entry_digest`.
 
-The request also carries the binding's tool name and tool schema version,
-so the approver sees which tool will run, not only the operation kind. A
-request may additionally carry an `action_preview` holding the binding's
-parameters (or a caller-chosen projection of them, flagged
-`action_preview_partial`); the preview is part of the presented fields
-covered by `input_digest`, and with a complete preview a backend can
-recompute `action_digest` from the presented fields before displaying
+The request also carries the binding's tool name, tool schema version and
+resource, so the approver sees which tool will run, not only the operation
+kind. A request may additionally carry an `action_preview`: a display copy
+of the binding's parameters derived by the coordinator from the binding
+itself, never supplied by the caller. Values under sensitive key names are
+withheld, control and bidirectional characters are replaced, and size and
+depth caps apply; when the preview is not the full parameter set it is
+flagged `action_preview_partial`. The preview is part of the presented
+fields covered by `input_digest`, and with a complete preview a backend
+can recompute `action_digest` from the presented fields before displaying
 anything. Deployments that must not disclose parameters omit the preview.
 
 #### Approval resolution
