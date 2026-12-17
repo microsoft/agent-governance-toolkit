@@ -150,6 +150,9 @@
       }
     ]
   },
+  "mcpScan": {
+    "exemptTools": []
+  },
   "poisoningPatterns": [
     {
       "source": "ignore previous instructions",

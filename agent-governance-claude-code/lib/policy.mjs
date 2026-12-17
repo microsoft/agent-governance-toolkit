@@ -335,6 +335,7 @@ export async function getPolicyStatus(state) {
     configuredPolicyError: state.configuredPolicyError?.message,
     configuredPolicyPath: state.configuredPolicyPath,
     denyOnPolicyError: state.policy.denyOnPolicyError,
+    mcpScanExemptTools: state.policy.mcpScan.exemptTools,
     minimumPromptDefenseGrade: state.policy.minimumPromptDefenseGrade,
     mode: state.policy.mode,
     path: state.path,
@@ -487,6 +488,10 @@ function createMcpInvocationBackend(policy, scanner) {
       }
 
       const toolName = String(context.toolName ?? "");
+      if (policy.mcpScan.exemptTools.some((exempt) => matchesToolName(exempt, toolName))) {
+        return "allow";
+      }
+
       const description = [String(context.commandText ?? ""), String(context.serializedArgs ?? "")]
         .filter(Boolean)
         .join("\n");
@@ -663,6 +668,10 @@ export function compilePolicy(raw) {
     minimumPromptDefenseGrade: String(
       raw?.minimumPromptDefenseGrade ?? DEFAULT_MIN_PROMPT_DEFENSE_GRADE,
     ).toUpperCase(),
+    mcpScan: {
+      // "*" is ignored so one entry cannot silently turn the scan off for every tool.
+      exemptTools: toStringArray(raw?.mcpScan?.exemptTools).filter((tool) => tool !== "*"),
+    },
     mode,
     poisoningPatterns: (raw?.poisoningPatterns ?? []).map(compilePoisoningPattern),
     policyDocument: raw?.policyDocument,
