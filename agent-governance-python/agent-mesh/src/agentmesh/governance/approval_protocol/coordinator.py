@@ -19,11 +19,14 @@ and returns a machine-readable reason code.
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from .binding import ActionBinding
+from .digest import canonicalize
 from .models import (
     ApprovalChainEntry,
     ApprovalRequest,
@@ -41,6 +44,119 @@ from .store import ApprovalStore
 
 class ApprovalProtocolError(Exception):
     """Raised when a request cannot be created or an entry cannot be recorded."""
+
+
+#: Maximum size, in canonical bytes, of a derived action preview. A preview
+#: is a display copy of the binding's parameters; past this size the action
+#: cannot be shown faithfully, so the open fails instead of truncating.
+_PREVIEW_MAX_CANONICAL_BYTES = 16_384
+
+#: Maximum nesting depth of a derived action preview.
+_PREVIEW_MAX_DEPTH = 8
+
+#: Replacement text stored in a preview where a value was withheld.
+_REDACTED = "[redacted]"
+
+#: Key-name words whose values are never shown in a preview. Keys are
+#: matched word by word (split on non-alphanumerics), so ``access_token``
+#: and ``Authorization`` match while ``max_tokens`` does not.
+_SENSITIVE_KEY_WORDS = frozenset(
+    {
+        "apikey",
+        "auth",
+        "authorization",
+        "cookie",
+        "credential",
+        "credentials",
+        "passwd",
+        "password",
+        "secret",
+        "session",
+        "token",
+    }
+)
+
+#: Bidirectional and invisible formatting characters. In a presented field
+#: these can make a value render as a different value (display spoofing).
+_BIDI_CONTROLS = frozenset(
+    "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
+
+
+def _is_display_unsafe(char: str) -> bool:
+    """True for control or bidirectional characters unsafe to present."""
+    if char in _BIDI_CONTROLS:
+        return True
+    return unicodedata.category(char) == "Cc" and char not in "\t\n"
+
+
+def _sanitize_display_text(text: str) -> str:
+    """Replace display-unsafe characters with U+FFFD."""
+    return "".join("\ufffd" if _is_display_unsafe(char) else char for char in text)
+
+
+def _check_presented_identifier(value: Optional[str], field_name: str) -> None:
+    """Fail closed if a presented identifier carries display-unsafe characters.
+
+    Identifiers (tool name, schema version, resource) are shown to the
+    approver verbatim and are part of the binding, so unlike preview text
+    they cannot be sanitized without breaking the digest round-trip; an
+    identifier that needs sanitizing is rejected instead.
+    """
+    if value is not None and any(_is_display_unsafe(char) for char in value):
+        raise ApprovalProtocolError(f"{field_name} contains control or bidirectional characters")
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.lower()
+    words = re.split(r"[^a-z0-9]+", lowered)
+    if any(word in _SENSITIVE_KEY_WORDS for word in words):
+        return True
+    return "api_key" in lowered or "private_key" in lowered
+
+
+def _preview_value(value: Any, *, depth: int) -> Any:
+    """Copy a parameter value into display shape (redact, sanitize, cap depth)."""
+    if isinstance(value, dict):
+        if depth > _PREVIEW_MAX_DEPTH:
+            raise ApprovalProtocolError("action preview exceeds the maximum nesting depth")
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if _is_sensitive_key(key):
+                out[_sanitize_display_text(key)] = _REDACTED
+            else:
+                out[_sanitize_display_text(key)] = _preview_value(item, depth=depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        if depth > _PREVIEW_MAX_DEPTH:
+            raise ApprovalProtocolError("action preview exceeds the maximum nesting depth")
+        return [_preview_value(item, depth=depth + 1) for item in value]
+    if isinstance(value, str):
+        return _sanitize_display_text(value)
+    return value
+
+
+def _derive_action_preview(
+    parameters: Mapping[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Derive the display preview from the binding's own parameters.
+
+    The coordinator is the only source of a preview: it copies the binding's
+    parameters, withholding values under sensitive key names and replacing
+    display-unsafe characters. Returns ``(preview, partial)`` where
+    ``partial`` is decided by comparing canonical bytes, so it is True
+    exactly when the preview is not the full parameter set (a withheld or
+    sanitized value) and a backend must not recompute the action digest
+    from the preview alone. Raises :class:`ApprovalProtocolError` when the
+    parameters cannot be shown within the size or depth caps: the open
+    fails rather than presenting an action other than the one that will
+    execute.
+    """
+    preview = _preview_value(dict(parameters), depth=1)
+    if len(canonicalize(preview)) > _PREVIEW_MAX_CANONICAL_BYTES:
+        raise ApprovalProtocolError("action preview exceeds the maximum display size")
+    partial = canonicalize(preview) != canonicalize(dict(parameters))
+    return preview, partial
 
 
 class ReasonCode:
@@ -151,24 +267,41 @@ class ApprovalCoordinator:
         chain_id: str,
         ttl_seconds: float,
         target_resource: Optional[str] = None,
-        action_preview: Optional[Mapping[str, Any]] = None,
         include_action_preview: bool = False,
         fail_closed_on_timeout: bool = True,
     ) -> tuple[PolicyDecisionRecord, ApprovalRequest]:
         """Open a durable approval request for a ``require_approval`` decision.
 
-        The request always carries the binding's tool name and tool schema
-        version, so an approver can see which tool will run (issue #4363).
-        The binding's parameters are disclosed only when the caller opts
-        in: pass ``include_action_preview=True`` to present the full
-        parameter set, or pass ``action_preview`` with a caller-chosen
-        projection (for example a redacted subset). A projection that
-        differs from the full parameters is stored with
-        ``action_preview_partial=True``.
+        The request always carries the binding's own tool name, tool schema
+        version and resource, so an approver sees the action the binding
+        commits to (issue #4363). A caller-supplied ``target_resource`` that
+        differs from the binding's resource is rejected: the presented
+        fields must rebuild the binding, or a backend cannot verify them
+        against ``action_digest`` before displaying anything.
+
+        With ``include_action_preview=True`` the coordinator also derives a
+        display preview from the binding's parameters. A preview is never
+        accepted from the caller: the coordinator copies it from the
+        binding, withholds values under sensitive key names, replaces
+        control and bidirectional characters, and enforces size and depth
+        caps. When the derived preview is not the full parameter set it is
+        stored with ``action_preview_partial=True``. If the parameters
+        cannot be shown within the caps the open fails, so an approver is
+        never shown an action other than the one that will execute.
         """
         chain = self.chains.get(chain_id)
         if chain is None:
             raise ApprovalProtocolError(f"unknown approval chain: {chain_id!r}")
+        if target_resource is not None and target_resource != binding.target.resource:
+            raise ApprovalProtocolError(
+                "target_resource does not match the binding target resource: "
+                f"{target_resource!r} != {binding.target.resource!r}"
+            )
+        _check_presented_identifier(binding.target.tool_name, "target_tool_name")
+        _check_presented_identifier(
+            binding.target.tool_schema_version, "target_tool_schema_version"
+        )
+        _check_presented_identifier(binding.target.resource, "target_resource")
 
         action_digest = binding.digest()
         decision = PolicyDecisionRecord(
@@ -182,11 +315,8 @@ class ApprovalCoordinator:
         now = self.clock()
         preview: Optional[dict[str, Any]] = None
         preview_partial = False
-        if action_preview is not None:
-            preview = dict(action_preview)
-            preview_partial = preview != dict(binding.parameters)
-        elif include_action_preview:
-            preview = dict(binding.parameters)
+        if include_action_preview:
+            preview, preview_partial = _derive_action_preview(binding.parameters)
         request = ApprovalRequest(
             policy_decision_id=decision.policy_decision_id,
             action_digest=action_digest,
@@ -197,9 +327,7 @@ class ApprovalCoordinator:
             approval_chain_version=chain.version,
             expires_at=now + timedelta(seconds=ttl_seconds),
             subject_id=binding.subject_id,
-            target_resource=target_resource
-            if target_resource is not None
-            else binding.target.resource,
+            target_resource=binding.target.resource,
             target_tool_name=binding.target.tool_name,
             target_tool_schema_version=binding.target.tool_schema_version,
             action_preview=preview,
@@ -208,12 +336,12 @@ class ApprovalCoordinator:
         )
         # Fail fast if the presented fields cannot be canonicalized: they
         # are hashed into the input digest the approver attests to, so a
-        # non-JSON preview must surface here, not at the first vote.
+        # non-JSON field must surface here, not at the first vote.
         try:
             request.input_digest()
         except (TypeError, ValueError) as exc:
             raise ApprovalProtocolError(
-                f"action preview is not JSON-serializable: {exc}"
+                f"presented fields are not JSON-serializable: {exc}"
             ) from exc
         self.store.save_request(request)
         return decision, request

@@ -114,10 +114,12 @@ class ApprovalRequest:
     ``target_tool_name`` and ``target_tool_schema_version`` identify the tool
     the binding commits to, so an approver sees what will run rather than
     only the operation kind (issue #4363). ``action_preview`` optionally
-    carries the binding's parameters (or a caller-chosen projection of
-    them) for display; ``action_preview_partial`` is True when the preview
-    is not the full parameter set, in which case the preview alone cannot
-    be used to recompute the action digest.
+    carries a display copy of the binding's parameters, derived by the
+    coordinator from the binding itself and never supplied by the caller;
+    ``action_preview_partial`` is True when the preview is not the full
+    parameter set (the coordinator withheld or sanitized a value), in
+    which case the preview alone cannot be used to recompute the action
+    digest.
     """
 
     policy_decision_id: str
