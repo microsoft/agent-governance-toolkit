@@ -3,9 +3,10 @@
 
 //! `audit` subcommand handlers.
 //!
-//! These read a serialized audit log — the JSON array of `AuditEntry` produced by
-//! `agentmesh::audit::AuditLogger::export_json` — and re-emit it. Fail-closed: a
-//! missing or malformed file exits 1 with a structured error.
+//! These read a serialized audit log and re-emit it. Two formats are accepted:
+//! the JSON array of `AuditEntry` produced by `export_json`, and the JSONL
+//! durable store written by `AuditLogger::with_store` (one entry per line).
+//! Fail-closed: a missing or malformed file exits 1 with a structured error.
 //!
 //! Limitation: the CLI does NOT re-verify the audit hash chain. `AuditLogger::verify`
 //! operates on in-memory state and the hashing is private, so `tail`/`export` treat the
@@ -26,11 +27,29 @@ pub fn run(cmd: AuditCommand) -> Result<(), CliError> {
 }
 
 /// Read and deserialize an audit log file, mapping IO/parse errors to fail-closed.
+///
+/// Accepts the `export_json` array and the durable store's JSONL form (one
+/// `AuditEntry` per line, blank lines ignored).
 fn load(path: &str) -> Result<Vec<AuditEntry>, CliError> {
     let data = fs::read_to_string(path)
         .map_err(|err| CliError::failure(format!("cannot read audit file '{path}': {err}")))?;
-    serde_json::from_str::<Vec<AuditEntry>>(&data)
-        .map_err(|err| CliError::failure(format!("invalid audit log '{path}': {err}")))
+    if let Ok(entries) = serde_json::from_str::<Vec<AuditEntry>>(&data) {
+        return Ok(entries);
+    }
+    let mut entries = Vec::new();
+    for (index, line) in data.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry = serde_json::from_str::<AuditEntry>(line).map_err(|err| {
+            CliError::failure(format!(
+                "invalid audit log '{path}' at line {}: {err}",
+                index + 1
+            ))
+        })?;
+        entries.push(entry);
+    }
+    Ok(entries)
 }
 
 fn tail(path: &str, limit: usize) -> Result<(), CliError> {
