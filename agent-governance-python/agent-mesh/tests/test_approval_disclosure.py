@@ -73,15 +73,34 @@ class TestToolIdentityDisclosure:
         assert presented["target_tool_name"] == "wire_transfer"
         assert presented["target_tool_schema_version"] == "1"
 
-    def test_tool_identity_survives_target_resource_override(self):
-        # The display override for target_resource must not hide the tool.
+    def test_presented_resource_is_the_bindings_own(self):
         coord = make_coordinator()
         binding = make_binding(
             target=ActionTarget("wire_transfer", "1", resource="account/42")
         )
-        _, request = open_request(coord, binding, target_resource="Treasury")
-        assert request.target_resource == "Treasury"
+        _, request = open_request(coord, binding)
+        assert request.target_resource == "account/42"
         assert request.target_tool_name == "wire_transfer"
+        assert request.target_tool_schema_version == "1"
+
+    def test_target_resource_override_is_rejected(self):
+        # A presented resource that differs from the binding's would not
+        # rebuild the binding, so the open fails instead of showing the
+        # approver a resource other than the one in the action digest.
+        coord = make_coordinator()
+        binding = make_binding(
+            target=ActionTarget("wire_transfer", "1", resource="account/42")
+        )
+        with pytest.raises(ApprovalProtocolError):
+            open_request(coord, binding, target_resource="Treasury")
+
+    def test_target_resource_matching_the_binding_is_accepted(self):
+        coord = make_coordinator()
+        binding = make_binding(
+            target=ActionTarget("wire_transfer", "1", resource="account/42")
+        )
+        _, request = open_request(coord, binding, target_resource="account/42")
+        assert request.target_resource == "account/42"
 
     def test_webhook_payload_names_the_tool(self):
         coord = make_coordinator()
@@ -109,9 +128,11 @@ class TestActionPreview:
 
     def test_backend_can_recompute_action_digest_from_presented_fields(self):
         # The point of the disclosure: what the approver sees must hash to
-        # the digest they approve (issue #4363).
+        # the digest they approve (issue #4363). The binding carries a
+        # resource so the presented target_resource takes part in the
+        # round-trip, not only the tool name.
         coord = make_coordinator()
-        binding = make_binding()
+        binding = make_binding(target=ActionTarget("wire_transfer", "1", resource="account/42"))
         _, request = open_request(coord, binding, include_action_preview=True)
         presented = request.presented_canonical()
         rebuilt = ActionBinding(
@@ -127,25 +148,101 @@ class TestActionPreview:
         )
         assert rebuilt.digest() == request.action_digest
 
-    def test_redacted_preview_is_marked_partial(self):
+    def test_caller_supplied_preview_is_not_accepted(self):
+        # The coordinator derives the preview from the binding; there is no
+        # parameter for a caller to supply one with.
         coord = make_coordinator()
-        _, request = open_request(
-            coord, make_binding(), action_preview={"to": "ACME"}
-        )
-        assert request.action_preview == {"to": "ACME"}
-        assert request.action_preview_partial is True
+        with pytest.raises(TypeError):
+            open_request(coord, make_binding(), action_preview={"to": "ACME"})
 
-    def test_explicit_full_preview_is_not_partial(self):
+    def test_preview_shows_the_action_that_will_execute(self):
+        # Regression for the review attack: the binding commits to a
+        # transfer of 1,000,000 to EVIL-CORP, so that - and nothing else -
+        # is what the approver is shown, and it rebuilds the action digest.
         coord = make_coordinator()
-        _, request = open_request(
-            coord, make_binding(), action_preview={"amount": 100, "to": "ACME"}
+        binding = make_binding(parameters={"to": "EVIL-CORP", "amount": 1000000})
+        _, request = open_request(coord, binding, include_action_preview=True)
+        assert request.action_preview == {"to": "EVIL-CORP", "amount": 1000000}
+        assert request.action_preview_partial is False
+        presented = request.presented_canonical()
+        rebuilt = ActionBinding(
+            operation=presented["operation"],
+            agent_id=presented["agent_id"],
+            subject_id=presented["subject_id"],
+            target=ActionTarget(
+                presented["target_tool_name"],
+                presented["target_tool_schema_version"],
+                resource=presented["target_resource"],
+            ),
+            parameters=presented["action_preview"],
         )
+        assert rebuilt.digest() == request.action_digest
+
+    def test_partial_flag_compares_canonical_bytes(self):
+        # 1 and True are equal in Python but differ in canonical form; the
+        # derived preview of {"force": 1, "n": 0} is the parameters
+        # themselves, so it is complete and rebuilds the digest.
+        coord = make_coordinator()
+        binding = make_binding(parameters={"force": 1, "n": 0})
+        _, request = open_request(coord, binding, include_action_preview=True)
+        assert request.action_preview == {"force": 1, "n": 0}
         assert request.action_preview_partial is False
 
-    def test_non_json_preview_rejected_at_open(self):
+    def test_sensitive_values_are_withheld_and_marked_partial(self):
         coord = make_coordinator()
+        binding = make_binding(
+            parameters={
+                "to": "ACME",
+                "password": "hunter2",
+                "headers": {"Authorization": "Bearer xyz"},
+                "max_tokens": 50,
+            }
+        )
+        _, request = open_request(coord, binding, include_action_preview=True)
+        assert request.action_preview["to"] == "ACME"
+        assert request.action_preview["password"] == "[redacted]"
+        assert request.action_preview["headers"]["Authorization"] == "[redacted]"
+        # A benign key that merely contains "tokens" is not a secret.
+        assert request.action_preview["max_tokens"] == 50
+        assert request.action_preview_partial is True
+        payload = build_webhook_request(request)
+        assert "hunter2" not in str(payload)
+        assert "Bearer xyz" not in str(payload)
+
+    def test_oversized_preview_fails_the_open(self):
+        coord = make_coordinator()
+        binding = make_binding(parameters={"blob": "x" * 20000})
         with pytest.raises(ApprovalProtocolError):
-            open_request(coord, make_binding(), action_preview={"bad": object()})
+            open_request(coord, binding, include_action_preview=True)
+
+    def test_deeply_nested_preview_fails_the_open(self):
+        coord = make_coordinator()
+        nested: dict = {}
+        cursor = nested
+        for _ in range(12):
+            cursor["level"] = {}
+            cursor = cursor["level"]
+        binding = make_binding(parameters={"deep": nested})
+        with pytest.raises(ApprovalProtocolError):
+            open_request(coord, binding, include_action_preview=True)
+
+    def test_control_characters_are_sanitized_and_marked_partial(self):
+        coord = make_coordinator()
+        binding = make_binding(parameters={"memo": "pay \u202e ACME"})
+        _, request = open_request(coord, binding, include_action_preview=True)
+        assert "\u202e" not in request.action_preview["memo"]
+        assert request.action_preview_partial is True
+
+    def test_control_character_in_tool_name_fails_the_open(self):
+        coord = make_coordinator()
+        binding = make_binding(target=ActionTarget("wire\u202etransfer", "1"))
+        with pytest.raises(ApprovalProtocolError):
+            open_request(coord, binding)
+
+    def test_non_json_parameters_rejected_at_open(self):
+        coord = make_coordinator()
+        with pytest.raises((TypeError, ValueError)):
+            open_request(coord, make_binding(parameters={"bad": object()}))
 
 
 class TestPresentedFieldsAreAttested:
