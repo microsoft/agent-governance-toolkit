@@ -159,6 +159,35 @@ rewriting was already possible by recomputing the chain before this change.
 A log already front-truncated by an older version is not automatically
 re-anchored and remains unverifiable by design.
 
+## MCP scan exemptions
+
+The `agt-mcp-scan` backend runs the SDK `McpSecurityScanner` over every tool
+call's command text and arguments. Its tool-poisoning patterns (such as
+`override`, `you must`, or `act as`) also match ordinary file contents, commit
+messages, and PR descriptions, so a `critical` or `high` finding denies the
+call even when `toolPolicies.allowedTools` allows the tool.
+
+To skip that scan for specific tools, list them in `mcpScan.exemptTools`:
+
+```json
+{
+  "mcpScan": {
+    "exemptTools": ["Write", "Edit", "MultiEdit"]
+  }
+}
+```
+
+- Names match the Claude Code tool name exactly, ignoring case. Patterns and
+  prefixes are not supported, so each MCP tool (for example
+  `mcp__ado__create_pull_request`) must be listed by its full name.
+- `"*"` is ignored; use `mode: "advisory"` to stop enforcing every check.
+- An exempt tool still goes through the rest of the policy: `toolPolicies`,
+  `blockedToolCalls`, and `directResourcePolicies` apply as before. Only the
+  `agt-mcp-scan` check is skipped.
+- The default is an empty list, so every tool call is scanned.
+
+`/agt-governance:agt-status` reports the active list as `mcpScanExemptTools`.
+
 ## Validation
 
 ```powershell
