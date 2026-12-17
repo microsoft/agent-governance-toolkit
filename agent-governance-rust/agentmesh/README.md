@@ -528,14 +528,9 @@ assert!(logger.verify()); // hash chain covers pre-restart entries
 assert_eq!(logger.persistence_mode(), PersistenceMode::Healthy);
 
 // Power-loss durability for every append (at the cost of one fsync per entry):
-let logger = AuditLogger::with_store_and_options(
-    "var/audit.jsonl",
-    None, // in-memory window defaults to 100,000 entries
-    StoreOptions {
-        fsync_each_write: true,
-        ..Default::default()
-    },
-)?;
+let mut options = StoreOptions::default();
+options.fsync_each_write = true;
+let logger = AuditLogger::with_store_and_options("var/audit.jsonl", None, options)?;
 ```
 
 **Store layout** (all artifacts live beside the store file):
@@ -551,7 +546,7 @@ let logger = AuditLogger::with_store_and_options(
 On Unix the store, lock, and quarantine files are created owner-only
 (`0600`), an existing loose file is tightened on the next write, and a
 symlinked (or swapped) store or lock path is refused on every reopen. Lock
-acquisition is bounded (one second by default, configurable through
+acquisition is bounded (five seconds by default, configurable through
 `StoreOptions::lock_timeout`) and backs off after a failure, so another
 process holding the lock cannot stall `log()` on the governed path
 indefinitely.
@@ -594,8 +589,9 @@ With a store attached:
   unavailable. On a healthy store the entry is appended synchronously and
   reported as `Written` (`Durable` with `StoreOptions::fsync_each_write`);
   when the store is damaged, the logger is closed, a conflict is unresolved,
-  or pending entries await `flush()`, the entry is still recorded in memory as
-  `Pending`. Callers must inspect the persistence status
+  or pending entries could not be drained, the entry is still recorded in
+  memory as `Pending`. Pending entries are retried by later `log()` calls and
+  drained by `flush()`. Callers must inspect the persistence status
   (`persistence_mode()`, `has_pending()`, `entry_status(seq)`) rather than
   expect an error from `log()`.
 - `flush()` is additive-only and does not repair or truncate the store. It
@@ -607,7 +603,8 @@ With a store attached:
   idempotent, and a failed close leaves the logger open for repair and retry.
 - `verify()` additionally scans the store file and fails closed on damaged,
   truncated, conflicted, or externally removed stores. It runs off-lock, so a
-  concurrent writer can cause a transient `false`.
+  concurrent writer (or a concurrent `flush()` draining pending entries in the
+  same process) can cause a transient `false`; retry.
 - `repair()` quarantines invalid data before truncating a damaged tail, and
   returns a `RestoreReport` listing every quarantined artifact with its
   SHA-256, byte length, and origin. It refuses a head-deleted store; when the

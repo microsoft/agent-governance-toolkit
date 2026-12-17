@@ -90,14 +90,11 @@ fn quarantine_artifacts(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn restart_round_trip_preserves_entries_and_verify() {
     let (_dir, path) = temp_store();
-    let logger = AuditLogger::with_store_and_options(
-        &path,
-        None,
-        StoreOptions {
-            fsync_each_write: true,
-            ..Default::default()
-        },
-    )
+    let logger = AuditLogger::with_store_and_options(&path, None, {
+        let mut options = StoreOptions::default();
+        options.fsync_each_write = true;
+        options
+    })
     .expect("open store");
     let e0 = logger.log("agent-1", "data.read", "allow");
     let e1 = logger.log("agent-1", "shell:rm", "deny");
@@ -1118,10 +1115,8 @@ fn torn_last_line_opens_fail_closed_and_strict_open_refuses() {
     assert!(logger.has_pending());
 
     // Strict: refuse to open instead of silently degrading.
-    let strict = StoreOptions {
-        strict_open: true,
-        ..Default::default()
-    };
+    let mut strict = StoreOptions::default();
+    strict.strict_open = true;
     let err = match AuditLogger::with_store_and_options(&path, None, strict) {
         Ok(_) => panic!("strict open must refuse a damaged store"),
         Err(err) => err,

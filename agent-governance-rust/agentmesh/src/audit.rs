@@ -700,13 +700,21 @@ impl AuditLogger {
         // first (a pending sequence may have been taken by another writer,
         // which must surface as a conflict, not a fork), then probe one entry
         // per call so an outage stays cheap; on success the rest is drained
-        // through flush.
-        if !state.closed && state.store_broken.is_none() && state.conflict_island.is_empty() {
+        // through flush. The O(1) pending counter gates the window scan.
+        if state.pending > 0
+            && !state.closed
+            && state.store_broken.is_none()
+            && state.conflict_island.is_empty()
+        {
             if let Err(detail) = sync_delta(config, &mut state, self.max_entries) {
                 state.store_broken = Some(detail);
             }
         }
-        if !state.closed && state.store_broken.is_none() && state.conflict_island.is_empty() {
+        if state.pending > 0
+            && !state.closed
+            && state.store_broken.is_none()
+            && state.conflict_island.is_empty()
+        {
             let first_pending = state
                 .entries
                 .iter()
@@ -1575,14 +1583,28 @@ fn append_entry_to_store(
             commit_write(state, entry, end, sync);
             Ok(true)
         }
-        Err(err) => match std::fs::read(&config.path) {
-            Ok(bytes)
-                if bytes.len() as u64 == expected_end && bytes[old_end as usize..] == line[..] =>
-            {
-                commit_write(state, entry, expected_end, false);
-                Ok(true)
+        Err(err) => match std::fs::metadata(&config.path) {
+            Ok(meta) if meta.len() == expected_end => {
+                // The full line may be on disk despite the write error:
+                // confirm by reading only the tail, never the whole store.
+                let tail = (|| -> std::io::Result<Vec<u8>> {
+                    let mut file = std::fs::File::open(&config.path)?;
+                    file.seek(SeekFrom::Start(old_end))?;
+                    let mut tail = Vec::new();
+                    file.read_to_end(&mut tail)?;
+                    Ok(tail)
+                })();
+                match tail {
+                    Ok(tail) if tail == line[..] => {
+                        commit_write(state, entry, expected_end, false);
+                        Ok(true)
+                    }
+                    _ => Err(format!(
+                        "store modified during append (foreign bytes; write error: {err})"
+                    )),
+                }
             }
-            Ok(bytes) if bytes.len() as u64 == old_end => Ok(false),
+            Ok(meta) if meta.len() == old_end => Ok(false),
             Ok(_) => Err(format!(
                 "store modified during append (partial or foreign bytes; write error: {err})"
             )),

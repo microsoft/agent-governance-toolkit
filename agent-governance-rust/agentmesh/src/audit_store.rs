@@ -36,7 +36,7 @@ pub(crate) const MAX_REPAIR_ATTEMPTS: usize = 3;
 /// short append/repair critical sections, and `log()` sits on the governed
 /// path, so waiting is capped by default and configurable through
 /// [`StoreOptions::lock_timeout`].
-pub(crate) const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ─────────────────────────── Public status types ───────────────────────────
 
@@ -150,7 +150,11 @@ pub enum ConflictResolution {
 }
 
 /// Options for a persistent audit store.
+///
+/// `#[non_exhaustive]` so fields can be added without breaking callers:
+/// start from [`StoreOptions::default`] and assign the fields you need.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct StoreOptions {
     /// When `true`, every append is followed by `sync_all` before the entry
     /// is reported [`EntryStatus::Durable`]. Default `false`: plain `log()`
@@ -164,9 +168,10 @@ pub struct StoreOptions {
     /// still detect this through `persistence_mode()` and `verify()`).
     pub strict_open: bool,
     /// Maximum time one store-lock acquisition waits before giving up and
-    /// recording the entry in memory as `Pending`. Default 1 second; a logger
+    /// recording the entry in memory as `Pending`. Default 5 seconds; a logger
     /// also stops retrying the lock for a growing backoff after a failure,
-    /// so a held lock cannot stall every governed call.
+    /// so a held lock cannot stall every governed call. Size it to the store:
+    /// opening a large store holds the lock while it scans.
     pub lock_timeout: Duration,
 }
 
@@ -338,6 +343,17 @@ fn open_secure(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> 
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        // Refuse a symlink before opening: for a dangling link the open
+        // below would create its target first.
+        if std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlinked audit store path '{}'", path.display()),
+            ));
+        }
     }
     let file = options.open(path)?;
     #[cfg(unix)]
