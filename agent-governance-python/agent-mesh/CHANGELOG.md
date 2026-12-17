@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Approval requests name the tool and can show the action (#4363).**
+  `ApprovalRequest` now carries `target_tool_name` and
+  `target_tool_schema_version` copied from the action binding, covered by
+  `input_digest` and carried in the webhook payload. With
+  `include_action_preview=True`, `ApprovalCoordinator.open_request` also
+  derives an `action_preview` from the binding's own parameters: the
+  preview is never caller-supplied, values under sensitive key names are
+  withheld, and a preview that is not the full parameter set is flagged
+  `action_preview_partial`.
+
 ### Security
 
 - **Trust-gated MCP client verifies server identity (Phase 1 of #4528).** [breaking]

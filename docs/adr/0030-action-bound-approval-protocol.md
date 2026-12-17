@@ -143,6 +143,8 @@ action_digest: sha256:...
 agent_id: agent-123
 subject_id: user-456
 operation: tool.invoke
+target_tool_name: sql_execute
+target_tool_schema_version: "2"
 target_resource: prod-db
 approval_chain_id: high-risk-tools
 approval_chain_version: "3"
@@ -173,6 +175,18 @@ entry_digest: sha256:...
 `entry_digest` covers the complete chain entry except itself, using
 SHA-256 over JCS. Entries are append-only and link through
 `previous_entry_digest`.
+
+The request also carries the binding's tool name, tool schema version and
+resource, so the approver sees which tool will run, not only the operation
+kind. A request may additionally carry an `action_preview`: a display copy
+of the binding's parameters derived by the coordinator from the binding
+itself, never supplied by the caller. Values under sensitive key names are
+withheld, control and bidirectional characters are replaced, and size and
+depth caps apply; when the preview is not the full parameter set it is
+flagged `action_preview_partial`. The preview is part of the presented
+fields covered by `input_digest`, and with a complete preview a backend
+can recompute `action_digest` from the presented fields before displaying
+anything. Deployments that must not disclose parameters omit the preview.
 
 #### Approval resolution
 
