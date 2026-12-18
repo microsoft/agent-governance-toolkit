@@ -7,13 +7,14 @@
 //! verification on corrupt/truncated stores, concurrent workers against one
 //! store, and the unchanged in-memory default — plus the lifecycle
 //! surface: `flush()`, `close()`, `log_durable()`, `repair()`, conflict
-//! reconciliation, quarantine classification, and degraded modes.
+//! reconciliation, quarantine classification, fail-closed `try_log()`, and
+//! degraded modes.
 
 use agentmesh::audit::{
     ArtifactOrigin, ConflictResolution, EntryStatus, NotAllocatedReason, PersistenceError,
     PersistenceMode, StoreOptions, UnverifiedReason,
 };
-use agentmesh::AuditLogger;
+use agentmesh::{AgentMeshClient, AuditLogger};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1242,6 +1243,150 @@ fn symlinked_store_path_is_refused() {
         Err(err) => err,
     };
     assert!(err.to_string().contains("symlinked"), "got: {err}");
+}
+
+#[test]
+fn zero_length_window_keeps_the_chain_across_restart() {
+    let (_dir, path) = temp_store();
+    {
+        let logger = AuditLogger::with_store_and_max_entries(&path, 0).expect("open");
+        logger.log("agent-1", "one", "allow");
+        logger.log("agent-1", "two", "allow");
+        assert!(logger.verify());
+        logger.close().expect("close persists");
+    }
+    let before = fs::read(&path).expect("bytes");
+
+    let reopened = AuditLogger::with_store_and_max_entries(&path, 0).expect("reopen");
+    assert!(reopened.verify());
+    let entry = reopened
+        .try_log("agent-1", "three", "allow")
+        .expect("append continues the chain");
+    assert_eq!(entry.seq, 2);
+    assert!(reopened.verify(), "new entry must link the on-disk tail");
+    assert!(fs::read(&path).expect("bytes").len() > before.len());
+}
+
+#[test]
+fn persistent_logger_is_not_faulted_by_an_unrelated_panic() {
+    let (_dir, path) = temp_store();
+    let logger = AuditLogger::with_store(&path).expect("open");
+    logger.log("agent-1", "before", "allow");
+
+    struct LogOnDrop<'a>(&'a AuditLogger);
+    impl Drop for LogOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.log("agent-1", "from-drop", "allow");
+        }
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = LogOnDrop(&logger);
+        panic!("unrelated failure");
+    }));
+    assert!(result.is_err(), "the panic is caught");
+    assert!(
+        logger.verify(),
+        "logging from a Drop during an unrelated panic must not fault the store"
+    );
+    assert_eq!(logger.persistence_mode(), PersistenceMode::Healthy);
+}
+
+#[test]
+fn repair_to_an_empty_store_forks_stale_seam_entries() {
+    let (_dir, path) = temp_store();
+    let logger = AuditLogger::with_store_and_max_entries(&path, 2).expect("open");
+    for i in 0..5 {
+        logger.log("agent-1", &format!("entry-{i}"), "allow");
+    }
+    logger.flush().expect("flush");
+    assert!(logger.verify());
+
+    // External truncation to an existing but empty file: repair treats it
+    // as a no-op, but window entries that linked an evicted seam must not be
+    // written as a non-genesis first line.
+    fs::write(&path, b"").expect("empty store");
+    let report = logger.repair().expect("repair on empty store");
+    assert_eq!(report.entries_removed, 0);
+    assert!(
+        logger.has_conflicts(),
+        "stale-seam entries must be forked, not chained"
+    );
+    assert!(!logger.verify());
+    let before = fs::read(&path).expect("bytes");
+    let _ = logger.flush();
+    assert_eq!(
+        fs::read(&path).expect("bytes"),
+        before,
+        "flush must not write a non-genesis first line"
+    );
+}
+
+#[test]
+fn try_log_fails_closed_when_the_store_is_unavailable() {
+    let (_dir, path) = temp_store();
+    let logger = AuditLogger::with_store(&path).expect("open");
+    logger.log("agent-1", "entry-0", "allow");
+
+    // A read-only store makes the write a no-op: `log()` still returns an
+    // entry (memory-only), but `try_log()` must refuse the governed action.
+    set_readonly(&path, true);
+    let entry = logger.log("agent-1", "entry-1", "allow");
+    assert_eq!(logger.entry_status(entry.seq), Some(EntryStatus::Pending));
+    let err = logger.try_log("agent-1", "governed", "allow").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PersistenceError::NotAllocated {
+                reason: NotAllocatedReason::Unavailable
+            }
+        ),
+        "got: {err}"
+    );
+
+    // Once writable the fail-closed path succeeds again.
+    set_readonly(&path, false);
+    let entry = logger
+        .try_log("agent-1", "governed", "allow")
+        .expect("store writable again");
+    assert_eq!(logger.entry_status(entry.seq), Some(EntryStatus::Written));
+    assert!(logger.verify());
+}
+
+#[test]
+fn governed_path_fails_closed_when_audit_store_is_unavailable() {
+    let (_dir, path) = temp_store();
+    let mut client = AgentMeshClient::new("agent-1").expect("client");
+    client.audit = AuditLogger::with_store(&path).expect("open");
+    client
+        .try_execute_with_governance("data.read", None)
+        .expect("first");
+
+    set_readonly(&path, true);
+    let err = client
+        .try_execute_with_governance("governed.action", None)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PersistenceError::NotAllocated {
+                reason: NotAllocatedReason::Unavailable
+            }
+        ),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn try_log_succeeds_for_a_memory_only_logger() {
+    let logger = AuditLogger::new();
+    let entry = logger
+        .try_log("agent-1", "data.read", "allow")
+        .expect("memory-only always succeeds");
+    assert_eq!(
+        logger.entry_status(entry.seq),
+        Some(EntryStatus::MemoryOnly)
+    );
 }
 
 #[test]

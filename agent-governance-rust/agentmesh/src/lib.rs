@@ -67,7 +67,7 @@ pub mod types;
 pub use agent_control_specification::{AgentControl, Manifest};
 
 pub use agentmesh_mcp::mcp::*;
-pub use audit::AuditLogger;
+pub use audit::{AuditLogger, PersistenceError};
 pub use control_support::{
     CircuitBreaker, CircuitState, ErrorBudget, HealthStatus, IncidentRecord, KillSwitch,
     KillSwitchDecision, KillSwitchEvent, KillSwitchReason, KillSwitchRegistry, KillSwitchScope,
@@ -197,6 +197,38 @@ impl AgentMeshClient {
             telemetry_sink: opts
                 .telemetry_sink
                 .unwrap_or_else(|| std::sync::Arc::new(telemetry::NoopTelemetrySink)),
+        })
+    }
+
+    /// Run an action through the full governance pipeline, failing closed if
+    /// a durable audit store is configured but the entry cannot be written.
+    ///
+    /// Unlike [`execute_with_governance`](Self::execute_with_governance), this
+    /// returns an error instead of proceeding with an unrecorded action when
+    /// the store is unavailable, damaged, conflicted, or the lock times out.
+    /// Memory-only loggers behave as in the infallible path.
+    pub fn try_execute_with_governance(
+        &self,
+        action: &str,
+        context: Option<&HashMap<String, policy_data::Value>>,
+    ) -> Result<GovernanceResult, PersistenceError> {
+        let decision = self.policy.evaluate(action, context);
+        let audit_entry = self
+            .audit
+            .try_log(&self.identity.did, action, decision.label())?;
+        let trust_score = self.trust.get_trust_score(&self.identity.did);
+
+        match &decision {
+            PolicyDecision::Allow => self.trust.record_success(&self.identity.did),
+            PolicyDecision::Deny(_) => self.trust.record_failure(&self.identity.did),
+            _ => {}
+        }
+
+        Ok(GovernanceResult {
+            allowed: decision.is_allowed(),
+            decision,
+            trust_score,
+            audit_entry,
         })
     }
 

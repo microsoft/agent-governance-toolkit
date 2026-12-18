@@ -602,6 +602,12 @@ With a store attached:
   drained by `flush()`. Callers must inspect the persistence status
   (`persistence_mode()`, `has_pending()`, `entry_status(seq)`) rather than
   expect an error from `log()`.
+- `try_log()` is the fail-closed variant: with a store configured it returns
+  `PersistenceError` instead of an entry when the lock is unavailable, the
+  store is damaged or conflicted, or a write has no effect. Governance paths
+  that must not proceed without a durable record should use
+  `AgentMeshClient::try_execute_with_governance`, which is built on it. Memory-only
+  loggers always succeed in both variants.
 - `flush()` is additive-only and does not repair or truncate the store. It
   persists outstanding pending entries and syncs the store, returning the number of
   entries persisted.
