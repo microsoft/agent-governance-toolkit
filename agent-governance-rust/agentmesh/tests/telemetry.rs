@@ -134,3 +134,42 @@ fn otel_sink_uses_global_noop_provider_without_panicking() {
 
     sink.record_policy_evaluation(&event);
 }
+
+#[test]
+fn try_execute_with_governance_emits_no_telemetry_when_store_unavailable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("audit.jsonl");
+    let sink = Arc::new(RecordingSink::default());
+    let mut client = AgentMeshClient::with_options(
+        "telemetry-test",
+        ClientOptions {
+            policy_yaml: Some(policy_yaml()),
+            telemetry_sink: Some(sink.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    client.audit = agentmesh::AuditLogger::with_store(&path).expect("open");
+    client
+        .try_execute_with_governance("data.read", None)
+        .expect("first");
+
+    let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&path, perms).expect("set readonly");
+
+    let err = client
+        .try_execute_with_governance("data.read", None)
+        .unwrap_err();
+    assert!(
+        matches!(err, agentmesh::PersistenceError::NotAllocated { .. }),
+        "got: {err}"
+    );
+
+    let events = sink.events();
+    assert_eq!(
+        events.len(),
+        1,
+        "refused call must not emit telemetry: {events:?}"
+    );
+}
