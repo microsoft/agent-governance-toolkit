@@ -208,9 +208,27 @@ fn audit_tail_reads_jsonl_store() {
 fn audit_tail_malformed_jsonl_exit1() {
     // Given: a JSONL file whose second line is not an entry.
     let tmp = TempDir::new().unwrap();
-    let path = write_fixture(&tmp, "audit.jsonl", "not-an-entry\n");
+    let array: Vec<serde_json::Value> = serde_json::from_str(&audit_json(1)).unwrap();
+    let first = serde_json::to_string(&array[0]).unwrap();
+    let path = write_fixture(&tmp, "audit.jsonl", &format!("{first}\nnot-an-entry\n"));
 
-    // When/Then: fail closed with a structured error.
+    // When/Then: fail closed with a structured, line-numbered error. On main
+    // this file is rejected by the array parser, so the line number proves
+    // the JSONL path produced the failure.
+    agentmesh()
+        .args(["audit", "tail", &path])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("at line 2"));
+}
+
+#[test]
+fn audit_tail_empty_jsonl_file_exit1() {
+    // Given: a truly empty file (distinct from the valid `[]` array).
+    let tmp = TempDir::new().unwrap();
+    let path = write_fixture(&tmp, "audit.jsonl", "");
+
+    // When/Then: fail closed — an empty file is malformed, not "no entries".
     agentmesh()
         .args(["audit", "tail", &path])
         .assert()

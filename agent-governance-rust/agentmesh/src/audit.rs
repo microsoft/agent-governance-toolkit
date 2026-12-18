@@ -1531,14 +1531,16 @@ fn sync_delta(
                 None => return Err("audit store sequence number overflow at u64::MAX".to_string()),
             };
             state.entries.push(entry);
-            if let Some(max) = max {
-                state.evict_overflow(max, true);
-            }
         } else {
             state.conflict_island.push(entry);
         }
         state.on_disk_end += (rel + 1) as u64;
         pos += rel + 1;
+    }
+    // Evict once for the whole delta: draining the front of a large window
+    // once is far cheaper than once per adopted entry while holding the lock.
+    if let Some(max) = max {
+        state.evict_overflow(max, true);
     }
     Ok(())
 }

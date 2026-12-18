@@ -558,9 +558,10 @@ recomputed hashes and the result verifies on a fresh open; rolling back to an
 older complete file also verifies; and a tail truncation landing exactly on a
 line boundary is indistinguishable from a shorter valid chain on a fresh open.
 What is detected: any damage or gap in the prefix, missing head lines (the
-first line must be genesis), torn final lines, and any edit that does not
-re-hash the whole chain. Against a local writer, key the chain (HMAC) or
-anchor the head hash outside the store; that is outside this release.
+first line must be genesis), a torn final line (including a missing trailing
+newline), and any edit that does not re-hash the whole chain. Against a local
+writer, key the chain (HMAC) or anchor the head hash outside the store; that is
+outside this release.
 
 **Startup and recovery.** Construction scans the store and accepts only lines
 that continue the hash chain from genesis: the first line must be the genesis
@@ -577,11 +578,18 @@ process while this logger was offline are adopted on the next durable
 operation. The memory-only default path never performs any I/O.
 
 **Concurrency.** Every durable operation acquires the sidecar lock before
-the in-process state lock (never the reverse). If two loggers or processes
-append concurrently, the next adoption pass reconciles the file: entries that
-fork off the accepted chain form a conflict island, reported by `conflicts()`
-(sorted by `(seq, hash)`) and `has_conflicts()`. While a conflict is
-unresolved, `flush()` and `log_durable()` refuse with `PersistenceError`.
+the in-process state lock (never the reverse). The store is designed for
+**one writer process at a time**: the sidecar lock coordinates sequential
+writers. A writer that cannot acquire the lock within `lock_timeout` keeps its
+entries in memory as `Pending` and backs off; when it retries, entries whose
+sequence numbers another writer has since taken are reported as a conflict
+island. Concurrent writers are therefore **best effort**, and high-contention
+multi-process workloads can lose entries that were never persisted — the
+supported writer model is being settled in #4715. Within one process, entries
+appended by another logger are adopted on the next durable operation: entries
+that fork off the accepted chain form a conflict island, reported by
+`conflicts()` (sorted by `(seq, hash)`) and `has_conflicts()`. While a conflict
+is unresolved, `flush()` and `log_durable()` refuse with `PersistenceError`.
 
 With a store attached:
 

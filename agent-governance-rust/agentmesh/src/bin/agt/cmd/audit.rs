@@ -33,6 +33,11 @@ pub fn run(cmd: AuditCommand) -> Result<(), CliError> {
 fn load(path: &str) -> Result<Vec<AuditEntry>, CliError> {
     let data = fs::read_to_string(path)
         .map_err(|err| CliError::failure(format!("cannot read audit file '{path}': {err}")))?;
+    if data.trim().is_empty() {
+        return Err(CliError::failure(format!(
+            "invalid audit log '{path}': empty file"
+        )));
+    }
     if let Ok(entries) = serde_json::from_str::<Vec<AuditEntry>>(&data) {
         return Ok(entries);
     }

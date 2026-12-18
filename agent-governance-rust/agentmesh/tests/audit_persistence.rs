@@ -1093,6 +1093,37 @@ fn head_deletion_fails_closed_at_every_window_size() {
 }
 
 #[test]
+fn unterminated_final_line_is_torn_not_healthy() {
+    let (_dir, path) = temp_store();
+    {
+        let logger = AuditLogger::with_store(&path).expect("open");
+        logger.log("agent-1", "data.read", "allow");
+        logger.log("agent-1", "shell:rm", "deny");
+        logger.close().expect("close persists");
+    }
+    let mut bytes = fs::read(&path).expect("bytes");
+    // Drop only the final newline: the last record is complete JSON but the
+    // store is torn. It must not open Healthy and a later append must not
+    // join the two entries into one unparseable line.
+    assert_eq!(bytes.pop(), Some(b'\n'));
+    fs::write(&path, &bytes).expect("newline-less store");
+
+    let logger = AuditLogger::with_store(&path).expect("fail-closed open");
+    assert!(!logger.verify(), "unterminated final line is torn");
+    let entry = logger.log("agent-1", "after-torn", "allow");
+    assert_eq!(
+        logger.entry_status(entry.seq),
+        Some(EntryStatus::Pending),
+        "no bytes are appended to the torn line"
+    );
+    assert_eq!(fs::read(&path).expect("bytes"), bytes);
+
+    let report = logger.repair().expect("repair");
+    assert_eq!(report.quarantines.len(), 1);
+    assert!(logger.verify(), "re-anchored logger verifies again");
+}
+
+#[test]
 fn torn_last_line_opens_fail_closed_and_strict_open_refuses() {
     let (_dir, path) = temp_store();
     {

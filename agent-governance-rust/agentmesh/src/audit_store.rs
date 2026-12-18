@@ -413,7 +413,7 @@ impl SidecarLock {
                             format!("timed out after {timeout:?} waiting for the audit store lock"),
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(1));
                 }
                 Err(std::fs::TryLockError::Error(err)) => return Err(err),
             }
@@ -507,6 +507,8 @@ pub(crate) fn read_store(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 ///   prefix, so anything else means the head was deleted or replaced and is
 ///   reported as [`ScanState::Corrupt`] at offset 0 (truncation, not a
 ///   silently shorter chain);
+/// * an unterminated final line is a torn write → [`ScanState::Corrupt`] at
+///   its start offset (a missing trailing newline must not be appended to);
 /// * unparseable line, empty line, or self-hash mismatch → [`ScanState::Corrupt`]
 ///   at that line's start offset (damage/truncation; repair quarantines from there);
 /// * self-valid entry that fails link/sequence continuity against the accepted
@@ -532,7 +534,18 @@ pub(crate) fn scan_bytes(bytes: &[u8]) -> ScanResult {
     while line_start < bytes.len() {
         let rel = match bytes[line_start..].iter().position(|&b| b == b'\n') {
             Some(idx) => line_start + idx,
-            None => bytes.len(), // unterminated final line
+            // A final line without its trailing newline is a torn write:
+            // appending to it would join two entries into one unparseable
+            // line. Fail closed so repair quarantines it.
+            None => {
+                return ScanResult {
+                    file_len,
+                    state: ScanState::Corrupt {
+                        at: line_start as u64,
+                    },
+                    lines,
+                }
+            }
         };
         let raw = &bytes[line_start..rel];
         let end = if rel < bytes.len() {
