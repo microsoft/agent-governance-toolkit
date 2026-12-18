@@ -26,7 +26,9 @@ policies:
     )?;
 
     for action in ["data.read", "shell:rm"] {
-        let result = client.execute_with_governance(action, None);
+        // Fail closed: the action is refused if its audit record cannot be
+        // written (for example when a durable store is configured but full).
+        let result = client.try_execute_with_governance(action, None)?;
         println!(
             "{action}: allowed={}, decision={:?}, trust_score={}",
             result.allowed, result.decision, result.trust_score.score

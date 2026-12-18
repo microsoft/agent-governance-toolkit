@@ -1354,6 +1354,53 @@ fn try_log_fails_closed_when_the_store_is_unavailable() {
 }
 
 #[test]
+fn refused_try_log_calls_leave_no_record() {
+    let (_dir, path) = temp_store();
+    let logger = AuditLogger::with_store_and_max_entries(&path, 10).expect("open");
+    logger.log("agent-1", "entry-0", "allow");
+
+    // Many refused calls must not be buffered: the fail-closed contract
+    // reports failure, so a later success must not write those decisions.
+    set_readonly(&path, true);
+    for i in 0..50 {
+        let err = logger
+            .try_log("agent-1", &format!("refused-{i}"), "deny")
+            .unwrap_err();
+        assert!(
+            matches!(err, PersistenceError::NotAllocated { .. }),
+            "got: {err}"
+        );
+    }
+    assert_eq!(logger.entries().len(), 1, "refused entries were retained");
+
+    set_readonly(&path, false);
+    let ok = logger
+        .try_log("agent-1", "governed", "allow")
+        .expect("writable again");
+    assert_eq!(ok.seq, 1, "no sequence numbers were consumed by refusals");
+    assert_eq!(logger.entries().len(), 2);
+    let written: String = std::fs::read_to_string(&path).expect("store");
+    assert!(
+        !written.contains("refused-"),
+        "refused actions were recorded"
+    );
+    assert!(written.contains("governed"));
+    assert!(logger.verify());
+}
+
+#[test]
+fn closed_logger_returns_closed_not_unavailable() {
+    let (_dir, path) = temp_store();
+    let logger = AuditLogger::with_store(&path).expect("open");
+    logger.log("agent-1", "entry", "allow");
+    logger.close().expect("close");
+    let err = logger
+        .try_log("agent-1", "after-close", "allow")
+        .unwrap_err();
+    assert!(matches!(err, PersistenceError::Closed), "got: {err}");
+}
+
+#[test]
 fn governed_path_fails_closed_when_audit_store_is_unavailable() {
     let (_dir, path) = temp_store();
     let mut client = AgentMeshClient::new("agent-1").expect("client");

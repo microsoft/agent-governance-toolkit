@@ -64,7 +64,7 @@ struct PersistenceConfig {
 /// `std::sync::Mutex` poisoning is sticky: once panicked, every later
 /// `lock()` returns `Err` for the mutex's lifetime. Latching on that `Err`
 /// would re-fault the state forever and make `verify()` unrecoverable, so
-/// the latch is recorded here â€” at panic time â€” and a re-acquisition after
+/// the latch is recorded here — at panic time — and a re-acquisition after
 /// a completed re-anchor trusts the rebuilt state again.
 struct StateGuard<'a> {
     inner: MutexGuard<'a, AuditState>,
@@ -395,16 +395,16 @@ impl AuditLogger {
     /// island, pending revalidation, watermarks, and latches. Callers must hold
     /// the sidecar lock.
     ///
-    /// * `shrink_ok` â€” set by `repair()` and `resolve_conflicts(Discard)`, whose
+    /// * `shrink_ok` — set by `repair()` and `resolve_conflicts(Discard)`, whose
     ///   own validated operations legitimately shorten the store. Without it, a
     ///   file shorter than the recorded end offset is external truncation and
     ///   fails closed.
     ///
     /// Classification of current memory entries against the fresh disk view:
     ///
-    /// * present on disk (same `seq` + `hash`) â†’ represented by the disk chain;
-    /// * `seq` at or below the accepted tip but absent â†’ fork â†’ conflict island;
-    /// * above the accepted tip â†’ pending, revalidated by chain walking; the
+    /// * present on disk (same `seq` + `hash`) → represented by the disk chain;
+    /// * `seq` at or below the accepted tip but absent → fork → conflict island;
+    /// * above the accepted tip → pending, revalidated by chain walking; the
     ///   first non-linking pending and everything after it join the island.
     fn load_disk_state(
         config: &PersistenceConfig,
@@ -549,9 +549,10 @@ impl AuditLogger {
     }
 
     /// Fail-closed variant of [`log`](Self::log): returns an error when a
-    /// persistent store is configured but the entry could not be durably
-    /// written (lock unavailable, damaged store, unresolved conflict, or a
-    /// write failure). Memory-only loggers always succeed, as with `log()`.
+    /// persistent store is configured but the entry could not be written to
+    /// it (lock unavailable, damaged store, unresolved conflict, or a write
+    /// failure). A successful call means the bytes are written; they are
+    /// synced only with `StoreOptions::fsync_each_write`. Memory-only loggers always succeed, as with `log()`.
     ///
     /// Governance paths that must not proceed without an audit record should
     /// use this method through `AgentMeshClient::try_execute_with_governance`.
@@ -615,19 +616,76 @@ impl AuditLogger {
     fn back_off_lock(&self) {
         let backoff = self.lock_backoff.load(Ordering::Relaxed);
         self.lock_backoff.store(
-            backoff.saturating_mul(2).min(Self::MAX_LOCK_BACKOFF_MS),
+            // Bound the backoff by the lock timeout: beyond that, callers are
+            // better off actually trying the lock than refusing locally.
+            backoff
+                .saturating_mul(2)
+                .min(Self::MAX_LOCK_BACKOFF_MS)
+                .min(
+                    self.persistence
+                        .as_ref()
+                        .map_or(Self::MAX_LOCK_BACKOFF_MS, |c| {
+                            c.options
+                                .lock_timeout
+                                .as_millis()
+                                .min(u128::from(Self::MAX_LOCK_BACKOFF_MS))
+                                as u64
+                        }),
+                ),
             Ordering::Relaxed,
         );
         self.lock_retry_at
             .store(unix_millis_now().saturating_add(backoff), Ordering::Relaxed);
     }
 
-    /// Build, hash, push, and evict one entry. Shared by the store-backed and
+    /// Build and hash an entry without changing state. The sequence number
+    /// is only consumed when the entry is actually recorded by
+    /// [`push_built_entry`], which lets fail-closed paths discard a refused
+    /// entry without leaving a gap or a stale record.
+    fn build_entry(
+        state: &AuditState,
+        agent_id: &str,
+        action: &str,
+        decision: &str,
+        skill_audit_metadata: Option<SkillAuditMetadata>,
+    ) -> AuditEntry {
+        let mut entry = AuditEntry {
+            seq: state.next_seq,
+            timestamp: iso8601_now(),
+            agent_id: agent_id.to_string(),
+            action: action.to_string(),
+            decision: decision.to_string(),
+            previous_hash: state.tip_hash(),
+            hash: String::new(),
+            skill_audit_metadata,
+        };
+        entry.hash = compute_hash(&entry);
+        entry
+    }
+
+    /// Record a built entry in the window, consuming its sequence number.
+    /// `as_pending` is true for the infallible path (the write may not have
+    /// succeeded) and false when the entry is already confirmed on disk.
+    fn push_built_entry(
+        state: &mut AuditState,
+        entry: AuditEntry,
+        persistent: bool,
+        max_entries: Option<usize>,
+        as_pending: bool,
+    ) {
+        state.next_seq = entry.seq.saturating_add(1);
+        state.entries.push(entry);
+        if as_pending && persistent {
+            // commit_write clears this once the bytes are confirmed.
+            state.pending += 1;
+        }
+        if let Some(max) = max_entries {
+            state.evict_overflow(max, persistent);
+        }
+    }
+
+    /// Build, record, and evict one entry. Shared by the store-backed and
     /// memory-only append paths.
-    ///
-    /// `persistent` marks whether the entries are backed by a store: for
-    /// persistent loggers eviction stops at the persisted prefix, because a
-    /// `Pending` entry evicted from the window would be lost silently.
     fn push_entry(
         state: &mut AuditState,
         persistent: bool,
@@ -637,33 +695,8 @@ impl AuditLogger {
         decision: &str,
         skill_audit_metadata: Option<SkillAuditMetadata>,
     ) -> AuditEntry {
-        let seq = state.next_seq;
-        state.next_seq = state.next_seq.saturating_add(1);
-        let prev_hash = state.tip_hash();
-        let timestamp = iso8601_now();
-
-        let mut entry = AuditEntry {
-            seq,
-            timestamp,
-            agent_id: agent_id.to_string(),
-            action: action.to_string(),
-            decision: decision.to_string(),
-            previous_hash: prev_hash,
-            hash: String::new(),
-            skill_audit_metadata,
-        };
-        entry.hash = compute_hash(&entry);
-
-        state.entries.push(entry.clone());
-        if persistent {
-            // The entry cannot be in the store yet; commit_write clears it.
-            state.pending += 1;
-        }
-
-        if let Some(max) = max_entries {
-            state.evict_overflow(max, persistent);
-        }
-
+        let entry = Self::build_entry(state, agent_id, action, decision, skill_audit_metadata);
+        Self::push_built_entry(state, entry.clone(), persistent, max_entries, true);
         entry
     }
 
@@ -699,10 +732,11 @@ impl AuditLogger {
 
         // Take the cross-process sidecar lock, then the state lock (that
         // order is never reversed in this file). While a failed acquisition
-        // is backing off, skip the lock entirely and record the entry in
-        // memory as `Pending`: a held lock must not cost the timeout on
-        // every governed call.
-        if unix_millis_now() < self.lock_retry_at.load(Ordering::Relaxed) {
+        // is backing off, the infallible path skips the lock entirely and
+        // records the entry in memory as `Pending`: a held lock must not cost
+        // the timeout on every governed call. The fail-closed path always
+        // tries the lock so a freed lock is picked up immediately.
+        if !fail_closed && unix_millis_now() < self.lock_retry_at.load(Ordering::Relaxed) {
             let mut state = self.lock_state();
             return (
                 Self::push_entry(
@@ -714,24 +748,27 @@ impl AuditLogger {
                     decision,
                     skill_audit_metadata,
                 ),
-                fail_closed.then_some(PersistenceError::NotAllocated {
-                    reason: NotAllocatedReason::Unavailable,
-                }),
+                None,
             );
         }
         let Ok(_l0) = SidecarLock::acquire(&config.path, config.options.lock_timeout) else {
             self.back_off_lock();
             let mut state = self.lock_state();
             return (
-                Self::push_entry(
-                    &mut state,
-                    true,
-                    self.max_entries,
-                    agent_id,
-                    action,
-                    decision,
-                    skill_audit_metadata,
-                ),
+                if fail_closed {
+                    // Build for the return value only; consume no sequence.
+                    Self::build_entry(&state, agent_id, action, decision, skill_audit_metadata)
+                } else {
+                    Self::push_entry(
+                        &mut state,
+                        true,
+                        self.max_entries,
+                        agent_id,
+                        action,
+                        decision,
+                        skill_audit_metadata,
+                    )
+                },
                 fail_closed.then_some(PersistenceError::NotAllocated {
                     reason: NotAllocatedReason::Unavailable,
                 }),
@@ -769,7 +806,7 @@ impl AuditLogger {
                 .find(|e| !state.on_disk_up_to.map(|u| e.seq <= u).unwrap_or(false))
                 .cloned();
             if let Some(entry) = first_pending {
-                match append_entry_to_store(config, &mut state, &entry) {
+                match append_entry_to_store(config, &mut state, &entry, true) {
                     Ok(true) => {
                         let _ = self.flush_locked(config, &mut state);
                     }
@@ -786,7 +823,9 @@ impl AuditLogger {
         let ready = !state.closed
             && Self::prepare_append(config, &mut state, self.max_entries, self.window());
         if !ready {
-            let detail = if state.store_broken.is_some() {
+            let detail = if state.closed {
+                PersistenceError::Closed
+            } else if state.store_broken.is_some() {
                 PersistenceError::RepairRequired {
                     detail: state
                         .store_broken
@@ -802,6 +841,12 @@ impl AuditLogger {
                     reason: NotAllocatedReason::Unavailable,
                 }
             };
+            if fail_closed {
+                // Build for the return value only; do not record it.
+                let entry =
+                    Self::build_entry(&state, agent_id, action, decision, skill_audit_metadata);
+                return (entry, Some(detail));
+            }
             return (
                 Self::push_entry(
                     &mut state,
@@ -812,12 +857,39 @@ impl AuditLogger {
                     decision,
                     skill_audit_metadata,
                 ),
-                fail_closed.then_some(detail),
+                None,
             );
         }
 
-        // Reserve-before-write: the entry exists in memory first; store
-        // watermarks advance only when the bytes are confirmed.
+        if fail_closed {
+            // Reserve the sequence only after the bytes are confirmed.
+            let entry = Self::build_entry(&state, agent_id, action, decision, skill_audit_metadata);
+            return match append_entry_to_store(config, &mut state, &entry, false) {
+                Ok(true) => {
+                    Self::push_built_entry(
+                        &mut state,
+                        entry.clone(),
+                        true,
+                        self.max_entries,
+                        false,
+                    );
+                    (entry, None)
+                }
+                Ok(false) => (
+                    entry,
+                    Some(PersistenceError::NotAllocated {
+                        reason: NotAllocatedReason::Unavailable,
+                    }),
+                ),
+                Err(detail) => {
+                    state.store_broken = Some(detail.clone());
+                    (entry, Some(PersistenceError::Store(detail)))
+                }
+            };
+        }
+
+        // Infallible path: the entry exists in memory first, so a failed
+        // write still leaves it as `Pending` for a later flush to retry.
         let entry = Self::push_entry(
             &mut state,
             true,
@@ -827,20 +899,14 @@ impl AuditLogger {
             decision,
             skill_audit_metadata,
         );
-        match append_entry_to_store(config, &mut state, &entry) {
+        match append_entry_to_store(config, &mut state, &entry, true) {
             Err(detail) => {
                 state.store_broken = Some(detail.clone());
-                (
-                    entry,
-                    fail_closed.then_some(PersistenceError::Store(detail)),
-                )
+                (entry, Some(PersistenceError::Store(detail)))
             }
-            // A no-op write (e.g. a read-only store) is a failed durable
-            // append even though no latch is needed: the entry stays
-            // pending in memory, which fail-closed callers must not accept.
             Ok(false) => (
                 entry,
-                fail_closed.then_some(PersistenceError::NotAllocated {
+                Some(PersistenceError::NotAllocated {
                     reason: NotAllocatedReason::Unavailable,
                 }),
             ),
@@ -852,7 +918,7 @@ impl AuditLogger {
     /// acquired:
     /// re-anchor a poisoned state from disk, then delta-read entries other
     /// processes appended. Returns `false` when the store is not ready for
-    /// a direct append â€” damaged (latched), conflicted, or holding pending
+    /// a direct append — damaged (latched), conflicted, or holding pending
     /// entries that only `flush()` may drain.
     fn prepare_append(
         config: &PersistenceConfig,
@@ -884,11 +950,11 @@ impl AuditLogger {
     /// Memory-only loggers (the default) check the in-memory chain exactly
     /// as before. Persistent loggers additionally verify the store:
     ///
-    /// * **D** â€” the store file is read and fully scanned (hash, link, and
+    /// * **D** — the store file is read and fully scanned (hash, link, and
     ///   sequence checks over every line);
-    /// * **M** â€” the in-memory chain hashes and links correctly against its
+    /// * **M** — the in-memory chain hashes and links correctly against its
     ///   seam;
-    /// * **X** â€” the two views agree: watermarks never claim more than the
+    /// * **X** — the two views agree: watermarks never claim more than the
     ///   file holds, every `Written`/`Durable` entry is on disk with the
     ///   same bytes, and no `Pending` entry is present under its sequence.
     ///
@@ -947,7 +1013,7 @@ impl AuditLogger {
             _ => return false,
         };
         let disk_tip_seq = disk_chain.last().map(|e| e.seq);
-        // Index the disk chain once: a per-entry linear search is O(nÂ²).
+        // Index the disk chain once: a per-entry linear search is O(n²).
         let disk_by_seq: std::collections::HashMap<u64, &AuditEntry> =
             disk_chain.iter().map(|e| (e.seq, *e)).collect();
 
@@ -1052,9 +1118,9 @@ impl AuditLogger {
 
     /// High-level persistence mode of this logger.
     ///
-    /// Precedence: memory-only â†’ damaged store (`Pending`, fail-closed) â†’
-    /// unresolved conflict (`Conflicted`) â†’ outstanding pending entries
-    /// (`Pending`) â†’ closed â†’ healthy.
+    /// Precedence: memory-only → damaged store (`Pending`, fail-closed) →
+    /// unresolved conflict (`Conflicted`) → outstanding pending entries
+    /// (`Pending`) → closed → healthy.
     pub fn persistence_mode(&self) -> PersistenceMode {
         if self.persistence.is_none() {
             return PersistenceMode::MemoryOnly;
@@ -1176,7 +1242,7 @@ impl AuditLogger {
         let mut resolved = 0usize;
         let mut failure: Option<String> = None;
         for entry in &pending_entries {
-            match append_entry_to_store(config, state, entry) {
+            match append_entry_to_store(config, state, entry, true) {
                 Ok(true) => resolved += 1,
                 Ok(false) => {
                     failure = Some("store write had no effect (file unchanged)".to_string());
@@ -1260,7 +1326,7 @@ impl AuditLogger {
             decision,
             None,
         );
-        match append_entry_to_store(config, &mut state, &entry) {
+        match append_entry_to_store(config, &mut state, &entry, true) {
             Ok(true) => {
                 if let Err(err) = sync_store(&config.path) {
                     return Err(PersistenceError::Store(format!(
@@ -1305,13 +1371,13 @@ impl AuditLogger {
         Ok(())
     }
 
-    /// Explicit repair â€” the only operation that may mutate store bytes.
+    /// Explicit repair — the only operation that may mutate store bytes.
     ///
-    /// * healthy or missing store â†’ no-op report; existing quarantine
+    /// * healthy or missing store → no-op report; existing quarantine
     ///   artifacts are still classified (never deleted);
-    /// * conflict island â†’ [`ConflictUnresolved`](PersistenceError::ConflictUnresolved)
+    /// * conflict island → [`ConflictUnresolved`](PersistenceError::ConflictUnresolved)
     ///   (repair is not the conflict tool; no mutation);
-    /// * corruption â†’ scan, quarantine capture, up to three validation
+    /// * corruption → scan, quarantine capture, up to three validation
     ///   cycles, truncation reachable only through a passing validation,
     ///   re-verify, report. Cycle exhaustion aborts
     ///   with [`RepairRace`](PersistenceError::RepairRace) having performed
@@ -1392,7 +1458,7 @@ impl AuditLogger {
 
     /// Resolve a detected conflict explicitly.
     ///
-    /// * [`ConflictResolution::Refuse`] â€” never mutates the store; returns
+    /// * [`ConflictResolution::Refuse`] — never mutates the store; returns
     ///   the whole conflict set as
     ///   [`ConflictUnresolved`](PersistenceError::ConflictUnresolved).
     /// * [`ConflictResolution::Discard`] - drain chainable pending entries, capture
@@ -1422,7 +1488,7 @@ impl AuditLogger {
             });
         }
 
-        // Discard: repair first â€” rewriting over damaged bytes would
+        // Discard: repair first — rewriting over damaged bytes would
         // silently destroy evidence.
         if let Some(detail) = state.store_broken.clone() {
             return Err(PersistenceError::RepairRequired { detail });
@@ -1452,7 +1518,7 @@ impl AuditLogger {
             .collect();
         let mut drained = 0usize;
         for entry in &pending_entries {
-            match append_entry_to_store(config, &mut state, entry) {
+            match append_entry_to_store(config, &mut state, entry, true) {
                 Ok(true) => drained += 1,
                 Ok(false) => break,
                 Err(detail) => {
@@ -1538,7 +1604,7 @@ fn sync_delta(
 ) -> Result<(), String> {
     // Read only from the recorded end offset: open, check the length, seek,
     // and read the delta. Reading the whole file here would make every append
-    // O(file size) and the log O(nÂ²).
+    // O(file size) and the log O(n²).
     let mut file = match std::fs::File::open(&config.path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1592,19 +1658,21 @@ fn sync_delta(
             None => entry.seq == 0 && entry.previous_hash.is_empty(),
         };
         if chains {
-            // Pending entries this adoption forks join the island: the
-            // external writer owns the new sequence, and every later
-            // pending chains the forked tip.
-            if let Some(idx) = state.entries.iter().position(|e| e.seq >= entry.seq) {
-                let forked: Vec<AuditEntry> = state.entries.drain(idx..).collect();
-                // Every drained entry is beyond the old tip: all were pending.
-                state.pending = state.pending.saturating_sub(forked.len());
-                if idx == 0 {
-                    // The whole window was forked pending entries: re-anchor the
-                    // seam on the entry preceding the new tip.
-                    state.seam_hash = Some(entry.previous_hash.clone());
+            // A fork can only involve pending entries. With none, every
+            // in-memory entry is already on disk below the new tip, so the
+            // linear position scan is unnecessary — skip it entirely. This
+            // keeps adoption O(delta) instead of O(delta x window).
+            if state.pending > 0 {
+                if let Some(idx) = state.entries.iter().position(|e| e.seq >= entry.seq) {
+                    let forked: Vec<AuditEntry> = state.entries.drain(idx..).collect();
+                    state.pending = state.pending.saturating_sub(forked.len());
+                    if idx == 0 {
+                        // The whole window was forked pending entries: re-anchor the
+                        // seam on the entry preceding the new tip.
+                        state.seam_hash = Some(entry.previous_hash.clone());
+                    }
+                    state.conflict_island.extend(forked);
                 }
-                state.conflict_island.extend(forked);
             }
             state.disk_tip = Some((entry.hash.clone(), entry.seq));
             state.on_disk_up_to = Some(entry.seq);
@@ -1632,7 +1700,6 @@ fn commit_write(state: &mut AuditState, entry: &AuditEntry, end: u64, synced: bo
     state.on_disk_end = end;
     state.disk_tip = Some((entry.hash.clone(), entry.seq));
     state.on_disk_up_to = Some(entry.seq);
-    state.pending = state.pending.saturating_sub(1);
     if synced {
         state.durable_up_to = Some(entry.seq);
     }
@@ -1644,15 +1711,16 @@ fn commit_write(state: &mut AuditState, entry: &AuditEntry, end: u64, synced: bo
 /// reports an error the outcome is reconciled against the actual file
 /// bytes:
 ///
-/// * full line present â†’ adopted as `Written` (a failed `sync_all` never
+/// * full line present → adopted as `Written` (a failed `sync_all` never
 ///   counts as durable);
-/// * file unchanged â†’ nothing written, no latch;
+/// * file unchanged → nothing written, no latch;
 /// * anything else (partial or foreign bytes, vanished file with recorded
-///   data) â†’ fail closed with a latch for `repair()`.
+///   data) → fail closed with a latch for `repair()`.
 fn append_entry_to_store(
     config: &PersistenceConfig,
     state: &mut AuditState,
     entry: &AuditEntry,
+    pending_counted: bool,
 ) -> Result<bool, String> {
     let mut line =
         serde_json::to_string(entry).map_err(|err| format!("cannot serialise entry: {err}"))?;
@@ -1665,6 +1733,9 @@ fn append_entry_to_store(
     match append_line_durable_dir(&config.path, &line, sync) {
         Ok(end) => {
             commit_write(state, entry, end, sync);
+            if pending_counted {
+                state.pending = state.pending.saturating_sub(1);
+            }
             Ok(true)
         }
         Err(err) => match std::fs::metadata(&config.path) {
@@ -1681,6 +1752,9 @@ fn append_entry_to_store(
                 match tail {
                     Ok(tail) if tail == line[..] => {
                         commit_write(state, entry, expected_end, false);
+                        if pending_counted {
+                            state.pending = state.pending.saturating_sub(1);
+                        }
                         Ok(true)
                     }
                     _ => Err(format!(
@@ -1815,7 +1889,7 @@ fn iso8601_from_unix_secs(secs: u64) -> String {
     let minutes = (time_of_day % 3600) / 60;
     let seconds = time_of_day % 60;
 
-    // Days since epoch â†’ civil date (Howard Hinnant algorithm)
+    // Days since epoch → civil date (Howard Hinnant algorithm)
     let z = days as i64 + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -2076,7 +2150,7 @@ mod tests {
         for i in 0..10 {
             logger.log("agent", &format!("action-{}", i), "allow");
         }
-        // Replace the surviving head's previous_hash with a bogus value â€” the
+        // Replace the surviving head's previous_hash with a bogus value — the
         // seam from the evicted prefix should still be checked.
         {
             let mut state = logger.state.lock().unwrap();
@@ -2183,31 +2257,31 @@ mod tests {
     fn test_iso8601_from_unix_secs_known_values() {
         // Unix epoch.
         assert_eq!(iso8601_from_unix_secs(0), "1970-01-01T00:00:00Z");
-        // 2000-01-01T00:00:00Z â€” century start, divisible-by-400 leap year.
+        // 2000-01-01T00:00:00Z — century start, divisible-by-400 leap year.
         assert_eq!(iso8601_from_unix_secs(946_684_800), "2000-01-01T00:00:00Z");
-        // 2000-02-29T00:00:00Z â€” leap day in a divisible-by-400 century year.
+        // 2000-02-29T00:00:00Z — leap day in a divisible-by-400 century year.
         assert_eq!(iso8601_from_unix_secs(951_782_400), "2000-02-29T00:00:00Z");
-        // 2001-09-09T01:46:40Z â€” common reference timestamp (1e9 seconds).
+        // 2001-09-09T01:46:40Z — common reference timestamp (1e9 seconds).
         assert_eq!(
             iso8601_from_unix_secs(1_000_000_000),
             "2001-09-09T01:46:40Z"
         );
-        // 2023-11-14T22:13:20Z (1.7e9 seconds) â€” sanity check in current era.
+        // 2023-11-14T22:13:20Z (1.7e9 seconds) — sanity check in current era.
         assert_eq!(
             iso8601_from_unix_secs(1_700_000_000),
             "2023-11-14T22:13:20Z"
         );
-        // 2024-02-29T00:00:00Z â€” leap day in an ordinary (divisible-by-4) leap year.
+        // 2024-02-29T00:00:00Z — leap day in an ordinary (divisible-by-4) leap year.
         assert_eq!(
             iso8601_from_unix_secs(1_709_164_800),
             "2024-02-29T00:00:00Z"
         );
-        // 2024-03-01T00:00:00Z â€” day after the leap day, guards off-by-one.
+        // 2024-03-01T00:00:00Z — day after the leap day, guards off-by-one.
         assert_eq!(
             iso8601_from_unix_secs(1_709_251_200),
             "2024-03-01T00:00:00Z"
         );
-        // 2024-12-31T23:59:59Z â€” last second of a leap year.
+        // 2024-12-31T23:59:59Z — last second of a leap year.
         assert_eq!(
             iso8601_from_unix_secs(1_735_689_599),
             "2024-12-31T23:59:59Z"
@@ -2224,7 +2298,7 @@ mod tests {
     }
 }
 
-// â”€â”€ Durable persistence tests (issue #4715) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Durable persistence tests (issue #4715) ────────────────────────────────
 // Mutex poisoning and repair races against non-cooperator writers.
 
 #[cfg(test)]
@@ -2278,7 +2352,7 @@ mod persistence_tests {
             .unwrap_or(0)
     }
 
-    // â”€â”€ Mutex poisoning â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── Mutex poisoning ───────────────────────────────────────────────────
 
     #[test]
     fn memory_only_state_is_not_latched_by_a_foreign_panic() {
@@ -2355,7 +2429,7 @@ mod persistence_tests {
         assert_eq!(logger.persistence_mode(), PersistenceMode::Healthy);
     }
 
-    // â”€â”€ Repair races against external writers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── Repair races against external writers ────────────────────────────
 
     #[test]
     fn repair_recaptures_external_append_then_truncates() {
@@ -2415,7 +2489,7 @@ mod persistence_tests {
         assert!(logger.verify(), "re-anchored logger verifies");
     }
 
-    // â”€â”€ Repeated external mutation aborts without destructive ops â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── Repeated external mutation aborts without destructive ops ────────
 
     #[test]
     fn repeated_external_mutation_aborts_repair_without_destructive_ops() {
@@ -2503,7 +2577,7 @@ mod persistence_tests {
         assert!(logger.verify(), "re-anchored logger verifies");
     }
 
-    // â”€â”€ Lock acquisition is bounded â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── Lock acquisition is bounded ──────────────────────────────────────
 
     #[test]
     fn lock_acquisition_times_out_instead_of_blocking_forever() {
@@ -2521,7 +2595,7 @@ mod persistence_tests {
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
     }
 
-    // â”€â”€ Hostile sequence numbers fail closed â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── Hostile sequence numbers fail closed ─────────────────────────────
 
     #[test]
     fn sequence_overflow_fails_closed_instead_of_panicking() {
@@ -2549,7 +2623,7 @@ mod persistence_tests {
         assert_eq!(appended.seq, 0, "no sequence is derived from an overflow");
     }
 
-    // â”€â”€ A foreign panic does not fault memory-only state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── A foreign panic does not fault memory-only state ─────────────────
 
     #[test]
     fn memory_only_logger_is_not_faulted_by_an_unrelated_panic() {

@@ -41,6 +41,13 @@ fn load(path: &str) -> Result<Vec<AuditEntry>, CliError> {
     if let Ok(entries) = serde_json::from_str::<Vec<AuditEntry>>(&data) {
         return Ok(entries);
     }
+    // JSONL store: a missing trailing newline is a torn write, matching the
+    // library's scan behaviour. The array form above is not line-based.
+    if !data.ends_with('\n') {
+        return Err(CliError::failure(format!(
+            "invalid audit log '{path}': torn final line (missing newline)"
+        )));
+    }
     let mut entries = Vec::new();
     for (index, line) in data.lines().enumerate() {
         if line.trim().is_empty() {

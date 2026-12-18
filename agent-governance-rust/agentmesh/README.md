@@ -58,12 +58,16 @@ policies:
     let client = AgentMeshClient::with_options("my-agent", opts)
         .expect("failed to create client");
 
-    // Run an action through the governance pipeline
-    let result = client.execute_with_governance("data.read", None);
+    // Fail closed: the action is refused if its audit record cannot be written.
+    let result = client
+        .try_execute_with_governance("data.read", None)
+        .expect("governed action with an audit record");
     println!("Decision: {:?}, Allowed: {}", result.decision, result.allowed);
 
     // Shell commands are denied
-    let result = client.execute_with_governance("shell:rm", None);
+    let result = client
+        .try_execute_with_governance("shell:rm", None)
+        .expect("governed action with an audit record");
     assert!(!result.allowed);
 
     // Audit chain is verifiable
@@ -127,7 +131,7 @@ let client = AgentMeshClient::with_options(
     },
 )?;
 
-let result = client.execute_with_governance("data.read", None);
+let result = client.try_execute_with_governance("data.read", None)?;
 assert!(result.allowed);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -398,7 +402,8 @@ Unified governance client combining all modules.
 |---|---|
 | `AgentMeshClient::new(agent_id)` | Create a client with defaults |
 | `AgentMeshClient::with_options(agent_id, opts)` | Create a client with custom config |
-| `client.execute_with_governance(action, context)` | Run action through governance pipeline |
+| `client.try_execute_with_governance(action, context)` | Run the governance pipeline, failing closed if the audit record cannot be written |
+| `client.execute_with_governance(action, context)` | Infallible pipeline; can proceed with no audit record when a store is unavailable |
 
 ### Policy (`policy.rs`)
 
@@ -488,7 +493,8 @@ SHA-256 hash-chained audit log for tamper detection.
 |---|---|
 | `AuditLogger::new()` | Create an audit logger |
 | `AuditLogger::with_store(path)` | Create a logger backed by a durable JSONL audit store (`with_store_and_max_entries` / `with_store_and_options` variants) |
-| `logger.log(agent_id, action, decision)` | Append an audit entry |
+| `logger.log(agent_id, action, decision)` | Append an audit entry (infallible; can be `Pending` in memory when a store is unavailable) |
+| `logger.try_log(agent_id, action, decision)` | Fail-closed append: returns `PersistenceError` instead of a `Pending` entry when the store cannot accept it |
 | `logger.log_with_skill_audit_metadata(...)` | Append trusted skill provenance and hash-only context snapshots |
 | `logger.log_durable(agent_id, action, decision)` | Append an entry and confirm it with `sync_all` before returning |
 | `logger.verify()` | Verify chain integrity |
@@ -605,8 +611,10 @@ With a store attached:
 - `try_log()` is the fail-closed variant: with a store configured it returns
   `PersistenceError` instead of an entry when the lock is unavailable, the
   store is damaged or conflicted, or a write has no effect. Governance paths
-  that must not proceed without a durable record should use
-  `AgentMeshClient::try_execute_with_governance`, which is built on it. Memory-only
+  unwritten audit record should use
+  `AgentMeshClient::try_execute_with_governance`, which is built on it. A
+  successful call means the record is written to the store, not necessarily
+  synced (that requires `StoreOptions::fsync_each_write`). Memory-only
   loggers always succeed in both variants.
 - `flush()` is additive-only and does not repair or truncate the store. It
   persists outstanding pending entries and syncs the store, returning the number of

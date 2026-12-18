@@ -237,6 +237,22 @@ fn audit_tail_empty_jsonl_file_exit1() {
 }
 
 #[test]
+fn audit_tail_torn_jsonl_line_exit1() {
+    // Given: a JSONL store whose last line lost its trailing newline.
+    let tmp = TempDir::new().unwrap();
+    let array: Vec<serde_json::Value> = serde_json::from_str(&audit_json(1)).unwrap();
+    let line = serde_json::to_string(&array[0]).unwrap();
+    let path = write_fixture(&tmp, "audit.jsonl", &line);
+
+    // When/Then: fail closed, matching the library's torn-line scan.
+    agentmesh()
+        .args(["audit", "tail", &path])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("torn final line"));
+}
+
+#[test]
 fn audit_tail_last_n() {
     // Given: an audit file with 50 entries.
     // When: `audit tail --limit 5`.

@@ -14,9 +14,15 @@
 //! let client = AgentMeshClient::new("my-agent")
 //!     .expect("failed to create client");
 //!
-//! let result = client.execute_with_governance("data.read", None);
+//! // Fail closed: an action is refused if its audit record cannot be written.
+//! let result = client.try_execute_with_governance("data.read", None)
+//!     .expect("governed action with a durable audit record");
 //! assert!(result.allowed);
 //! ```
+//!
+//! [`AgentMeshClient::execute_with_governance`] is infallible and can proceed
+//! with no audit record when a store is unavailable; prefer the `try_` form
+//! whenever the audit trail is required.
 
 #![cfg_attr(test, allow(deprecated))]
 
@@ -212,7 +218,21 @@ impl AgentMeshClient {
         action: &str,
         context: Option<&HashMap<String, policy_data::Value>>,
     ) -> Result<GovernanceResult, PersistenceError> {
+        #[cfg(feature = "telemetry")]
+        let policy_start = std::time::Instant::now();
         let decision = self.policy.evaluate(action, context);
+        #[cfg(feature = "telemetry")]
+        {
+            let event = telemetry::PolicyTelemetryEvent::new(
+                &self.identity.did,
+                action,
+                &decision,
+                policy_start.elapsed(),
+            );
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.telemetry_sink.record_policy_evaluation(&event);
+            }));
+        }
         let audit_entry = self
             .audit
             .try_log(&self.identity.did, action, decision.label())?;
@@ -234,6 +254,13 @@ impl AgentMeshClient {
 
     /// Run an action through the full governance pipeline:
     /// policy → audit → trust update.
+    ///
+    /// **This method can proceed with no audit record.** `log()` is
+    /// infallible: if a durable store is configured but unavailable (lock
+    /// timeout, read-only store, damaged bytes), the entry is held in memory
+    /// as `Pending` and the action still returns here with `allowed` set. Use
+    /// [`try_execute_with_governance`](Self::try_execute_with_governance) when
+    /// an action must not proceed without a durable audit record.
     pub fn execute_with_governance(
         &self,
         action: &str,
