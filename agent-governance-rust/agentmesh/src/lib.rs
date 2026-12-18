@@ -16,7 +16,7 @@
 //!
 //! // Fail closed: an action is refused if its audit record cannot be written.
 //! let result = client.try_execute_with_governance("data.read", None)
-//!     .expect("governed action with a durable audit record");
+//!     .expect("governed action with an audit record");
 //! assert!(result.allowed);
 //! ```
 //!
@@ -213,14 +213,24 @@ impl AgentMeshClient {
     /// returns an error instead of proceeding with an unrecorded action when
     /// the store is unavailable, damaged, conflicted, or the lock times out.
     /// Memory-only loggers behave as in the infallible path.
+    ///
+    /// The store is checked before policy evaluation, so a refusal caused by
+    /// an unavailable store does not spend policy quota (for example a
+    /// `rate_limit` allowance) and emits no telemetry event. An outage that
+    /// begins between that check and the append itself is still reported by
+    /// the append; in that rare race the policy decision has been spent.
     pub fn try_execute_with_governance(
         &self,
         action: &str,
         context: Option<&HashMap<String, policy_data::Value>>,
     ) -> Result<GovernanceResult, PersistenceError> {
+        self.audit.ensure_store_available()?;
         #[cfg(feature = "telemetry")]
         let policy_start = std::time::Instant::now();
         let decision = self.policy.evaluate(action, context);
+        let audit_entry = self
+            .audit
+            .try_log(&self.identity.did, action, decision.label())?;
         #[cfg(feature = "telemetry")]
         {
             let event = telemetry::PolicyTelemetryEvent::new(
@@ -233,9 +243,6 @@ impl AgentMeshClient {
                 self.telemetry_sink.record_policy_evaluation(&event);
             }));
         }
-        let audit_entry = self
-            .audit
-            .try_log(&self.identity.did, action, decision.label())?;
         let trust_score = self.trust.get_trust_score(&self.identity.did);
 
         match &decision {
@@ -260,7 +267,7 @@ impl AgentMeshClient {
     /// timeout, read-only store, damaged bytes), the entry is held in memory
     /// as `Pending` and the action still returns here with `allowed` set. Use
     /// [`try_execute_with_governance`](Self::try_execute_with_governance) when
-    /// an action must not proceed without a durable audit record.
+    /// an action must not proceed without an audit record.
     pub fn execute_with_governance(
         &self,
         action: &str,

@@ -232,8 +232,8 @@ pub enum NotAllocatedReason {
     NoStore,
     /// Logger closed: further entries are not persisted.
     Closed,
-    /// Store unavailable (corrupt, locked, or I/O failure); entry recorded
-    /// as `Pending` in memory only.
+    /// Store unavailable (corrupt, locked, or I/O failure). Infallible
+    /// `log()` records the entry as `Pending` in memory; `try_log()` does not.
     Unavailable,
 }
 

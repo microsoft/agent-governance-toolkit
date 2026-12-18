@@ -41,8 +41,16 @@ fn load(path: &str) -> Result<Vec<AuditEntry>, CliError> {
     if let Ok(entries) = serde_json::from_str::<Vec<AuditEntry>>(&data) {
         return Ok(entries);
     }
+    let trimmed = data.trim_start();
+    if trimmed.starts_with('[') {
+        // Looks like a JSON array (possibly truncated/malformed) — report the
+        // parse error rather than misclassifying it as a torn JSONL line.
+        return Err(CliError::failure(format!(
+            "invalid audit log '{path}': malformed JSON array"
+        )));
+    }
     // JSONL store: a missing trailing newline is a torn write, matching the
-    // library's scan behaviour. The array form above is not line-based.
+    // library's scan behaviour.
     if !data.ends_with('\n') {
         return Err(CliError::failure(format!(
             "invalid audit log '{path}': torn final line (missing newline)"
@@ -51,7 +59,16 @@ fn load(path: &str) -> Result<Vec<AuditEntry>, CliError> {
     let mut entries = Vec::new();
     for (index, line) in data.lines().enumerate() {
         if line.trim().is_empty() {
-            continue;
+            return Err(CliError::failure(format!(
+                "invalid audit log '{path}' at line {}: blank line",
+                index + 1
+            )));
+        }
+        if line.ends_with('\r') {
+            return Err(CliError::failure(format!(
+                "invalid audit log '{path}' at line {}: CRLF line endings are not supported",
+                index + 1
+            )));
         }
         let entry = serde_json::from_str::<AuditEntry>(line).map_err(|err| {
             CliError::failure(format!(

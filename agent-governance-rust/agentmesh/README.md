@@ -611,11 +611,13 @@ With a store attached:
 - `try_log()` is the fail-closed variant: with a store configured it returns
   `PersistenceError` instead of an entry when the lock is unavailable, the
   store is damaged or conflicted, or a write has no effect. Governance paths
-  unwritten audit record should use
+  that must not proceed without a written audit record should use
   `AgentMeshClient::try_execute_with_governance`, which is built on it. A
   successful call means the record is written to the store, not necessarily
-  synced (that requires `StoreOptions::fsync_each_write`). Memory-only
-  loggers always succeed in both variants.
+  synced (that requires `StoreOptions::fsync_each_write`). `try_log` waits up
+  to `lock_timeout` (5 s by default) for the store lock on every attempt so a
+  freed lock is picked up immediately. Memory-only loggers always succeed in
+  both variants.
 - `flush()` is additive-only and does not repair or truncate the store. It
   persists outstanding pending entries and syncs the store, returning the number of
   entries persisted.

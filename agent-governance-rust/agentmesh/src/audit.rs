@@ -452,21 +452,28 @@ impl AuditLogger {
         }
 
         // Re-classify the current memory chain against the fresh disk view.
+        // Index by (seq, hash) once: linear searches over the whole disk
+        // chain per memory entry made repair/resolve O(window x chain)
+        // while holding the store lock.
         let mem_entries = std::mem::take(&mut state.entries);
         let prior_island = std::mem::take(&mut state.conflict_island);
         let disk_last = chain.last().cloned();
+        let chain_set: std::collections::HashSet<(u64, String)> =
+            chain.iter().map(|e| (e.seq, e.hash.clone())).collect();
         let mut island: Vec<AuditEntry> = disk_island;
+        let mut island_set: std::collections::HashSet<(u64, String)> =
+            island.iter().map(|e| (e.seq, e.hash.clone())).collect();
         for e in prior_island {
-            if !chain.iter().any(|d| d.seq == e.seq && d.hash == e.hash)
-                && !island.iter().any(|d| d.seq == e.seq && d.hash == e.hash)
-            {
+            let key = (e.seq, e.hash.clone());
+            if !chain_set.contains(&key) && !island_set.contains(&key) {
+                island_set.insert(key);
                 island.push(e);
             }
         }
 
         let mut pending_entries: Vec<AuditEntry> = Vec::new();
         for e in mem_entries {
-            if chain.iter().any(|d| d.seq == e.seq && d.hash == e.hash) {
+            if chain_set.contains(&(e.seq, e.hash.clone())) {
                 continue; // already represented on disk
             }
             if disk_last.as_ref().map(|l| e.seq <= l.seq).unwrap_or(false) {
@@ -552,7 +559,13 @@ impl AuditLogger {
     /// persistent store is configured but the entry could not be written to
     /// it (lock unavailable, damaged store, unresolved conflict, or a write
     /// failure). A successful call means the bytes are written; they are
-    /// synced only with `StoreOptions::fsync_each_write`. Memory-only loggers always succeed, as with `log()`.
+    /// synced only with `StoreOptions::fsync_each_write`.
+    ///
+    /// This method never leaves a record behind on failure and never skips
+    /// the lock retry: while another process holds the store lock it waits
+    /// up to `StoreOptions::lock_timeout` (5 s by default) before refusing,
+    /// so latency-sensitive callers should size that timeout accordingly.
+    /// Memory-only loggers always succeed, as with `log()`.
     ///
     /// Governance paths that must not proceed without an audit record should
     /// use this method through `AgentMeshClient::try_execute_with_governance`.
@@ -569,6 +582,42 @@ impl AuditLogger {
             Some(err) => Err(err),
             None => Ok(entry),
         }
+    }
+
+    /// Preflight for fail-closed governance paths: fail if a configured
+    /// store cannot currently accept an append (closed, damaged,
+    /// conflicted, pending entries outstanding, or lock unavailable).
+    /// Memory-only loggers always pass. This check and the subsequent write
+    /// are separate lock acquisitions, so an outage beginning between them
+    /// is still reported by `try_log` itself.
+    pub(crate) fn ensure_store_available(&self) -> Result<(), PersistenceError> {
+        let Some(config) = self.persistence.as_ref() else {
+            return Ok(());
+        };
+        let _l0 =
+            SidecarLock::acquire(&config.path, config.options.lock_timeout).map_err(|_| {
+                PersistenceError::NotAllocated {
+                    reason: NotAllocatedReason::Unavailable,
+                }
+            })?;
+        let mut state = self.lock_state();
+        if state.closed {
+            return Err(PersistenceError::Closed);
+        }
+        if Self::prepare_append(config, &mut state, self.max_entries, self.window()) {
+            return Ok(());
+        }
+        Err(if let Some(detail) = state.store_broken.clone() {
+            PersistenceError::RepairRequired { detail }
+        } else if !state.conflict_island.is_empty() {
+            PersistenceError::ConflictUnresolved {
+                conflicts: Self::sorted(&state.conflict_island),
+            }
+        } else {
+            PersistenceError::NotAllocated {
+                reason: NotAllocatedReason::Unavailable,
+            }
+        })
     }
 
     /// Append a skill-aware audit entry. Skill identity is taken only from the
@@ -729,6 +778,21 @@ impl AuditLogger {
                 None,
             );
         };
+
+        if fail_closed {
+            // A closed logger can be answered from state alone; taking the
+            // sidecar lock first would waste the full lock timeout behind a
+            // live holder and then still return NotAllocated. (The guard is
+            // dropped before any sidecar acquisition, so lock order holds.)
+            let closed = self.lock_state().closed;
+            if closed {
+                let state = self.lock_state();
+                return (
+                    Self::build_entry(&state, agent_id, action, decision, skill_audit_metadata),
+                    Some(PersistenceError::Closed),
+                );
+            }
+        }
 
         // Take the cross-process sidecar lock, then the state lock (that
         // order is never reversed in this file). While a failed acquisition
@@ -2646,5 +2710,107 @@ mod persistence_tests {
             logger.verify(),
             "logging from a Drop during an unrelated panic must not fault the chain"
         );
+    }
+    #[test]
+    fn try_log_retries_lock_during_backoff() {
+        let (_dir, path) = temp_store();
+        let logger = AuditLogger::with_store(&path).expect("open");
+        logger.log("agent-1", "seed", "allow");
+
+        // Hold the sidecar lock to force an initial timeout/backoff.
+        let _held =
+            crate::audit_store::SidecarLock::acquire(&path, std::time::Duration::from_millis(50))
+                .expect("hold lock");
+        let err = logger.try_log("agent-1", "refused", "deny").unwrap_err();
+        assert!(matches!(
+            err,
+            PersistenceError::NotAllocated {
+                reason: NotAllocatedReason::Unavailable
+            }
+        ));
+        drop(_held);
+
+        // Fail-closed path must try the lock again immediately, not wait out
+        // the backoff window.
+        let entry = logger
+            .try_log("agent-1", "after-release", "allow")
+            .expect("lock is free");
+        assert_eq!(
+            entry.seq, 1,
+            "refused call must not consume a sequence number"
+        );
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("refused"));
+        assert!(text.contains("after-release"));
+    }
+
+    #[test]
+    fn backoff_is_capped_at_lock_timeout() {
+        let (_dir, path) = temp_store();
+        let logger = AuditLogger::with_store(&path).expect("open");
+        for _ in 0..8 {
+            logger.back_off_lock();
+        }
+        let backoff = logger
+            .lock_backoff
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let timeout_ms = logger
+            .persistence
+            .as_ref()
+            .map(|c| c.options.lock_timeout.as_millis() as u64)
+            .unwrap();
+        assert!(
+            backoff <= timeout_ms,
+            "backoff {backoff}ms exceeded timeout {timeout_ms}ms"
+        );
+    }
+
+    #[test]
+    fn held_lock_refusal_leaves_no_record() {
+        let (_dir, path) = temp_store();
+        let logger = AuditLogger::with_store(&path).expect("open");
+        logger.log("agent-1", "seed", "allow");
+        let _held =
+            crate::audit_store::SidecarLock::acquire(&path, std::time::Duration::from_secs(1))
+                .expect("hold lock");
+        let err = logger.try_log("agent-1", "blocked", "deny").unwrap_err();
+        assert!(matches!(
+            err,
+            PersistenceError::NotAllocated {
+                reason: NotAllocatedReason::Unavailable
+            }
+        ));
+        assert_eq!(
+            logger.entries().len(),
+            1,
+            "refused entry must not be retained"
+        );
+        drop(_held);
+        logger
+            .try_log("agent-1", "after", "allow")
+            .expect("after release");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("blocked"));
+        assert!(text.contains("after"));
+    }
+
+    #[test]
+    fn adoption_with_no_pending_entries_skips_scan() {
+        let (_dir, path) = temp_store();
+        let logger = AuditLogger::with_store_and_max_entries(&path, 5).expect("open");
+        logger.log("agent-1", "seed", "allow");
+        {
+            let other = AuditLogger::with_store(&path).expect("other");
+            for i in 0..3 {
+                other.log("agent-2", &format!("ext-{i}"), "allow");
+            }
+            other.close().expect("close");
+        }
+        // No pending entries in this logger, so adoption should not report a
+        // conflict and should leave the store healthy.
+        assert!(!logger.has_pending());
+        let _entry = logger.log("agent-1", "after", "allow");
+        assert!(!logger.has_conflicts());
+        assert!(logger.verify());
     }
 }
