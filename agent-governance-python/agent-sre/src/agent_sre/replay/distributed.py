@@ -10,6 +10,7 @@ and cross-agent consistency verification.
 from __future__ import annotations
 
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -273,31 +274,26 @@ class DistributedReplayEngine:
         return diffs
 
     def execution_order(self) -> list[str]:
-        """Get the execution order of agents based on delegation links."""
-        order: list[str] = []
-        visited: set[str] = set()
-
-        initiators = set(self._agent_traces.keys())
+        """Order registered agents after all their delegators."""
+        pending = dict.fromkeys(self._agent_traces, 0)
+        delegates: dict[str, list[str]] = {agent: [] for agent in self._agent_traces}
         for link in self._delegation_links:
-            initiators.discard(link.to_agent)
+            if link.from_agent in pending and link.to_agent in pending:
+                delegates[link.from_agent].append(link.to_agent)
+                pending[link.to_agent] += 1
 
-        def _visit(agent_id: str) -> None:
-            if agent_id in visited:
-                return
-            visited.add(agent_id)
-            order.append(agent_id)
-            for link in self._delegation_links:
-                if link.from_agent == agent_id:
-                    _visit(link.to_agent)
+        ready = deque(agent for agent, count in pending.items() if count == 0)
+        order: list[str] = []
+        while ready:
+            agent = ready.popleft()
+            order.append(agent)
+            for delegate in delegates[agent]:
+                pending[delegate] -= 1
+                if pending[delegate] == 0:
+                    ready.append(delegate)
 
-        for init in initiators:
-            _visit(init)
-
-        # Add any unvisited
-        for aid in self._agent_traces:
-            if aid not in visited:
-                order.append(aid)
-
+        # Keep agents blocked by cycles in registration order.
+        order.extend(agent for agent, count in pending.items() if count > 0)
         return order
 
     def to_dict(self) -> dict[str, Any]:

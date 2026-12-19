@@ -39,6 +39,29 @@ class TestDistributedReplay:
         order = engine.execution_order()
         assert order[0] == "agent-a"
 
+    def test_shared_delegate_follows_both_callers(self):
+        engine = DistributedReplayEngine()
+        for name in ("root", "left", "right", "worker"):
+            engine.add_agent_trace(name, self._make_trace(name, name))
+        engine.link_delegation("root", "left", "s1", "left")
+        engine.link_delegation("root", "right", "s2", "right")
+        engine.link_delegation("left", "worker", "s1", "worker")
+        engine.link_delegation("right", "worker", "s1", "worker")
+
+        order = engine.execution_order()
+        assert order[0] == "root"
+        assert sorted(order[1:3]) == ["left", "right"]
+        assert order[3:] == ["worker"]
+
+    def test_cycle_keeps_each_agent_once(self):
+        engine = DistributedReplayEngine()
+        for name in ("a", "b"):
+            engine.add_agent_trace(name, self._make_trace(name, name))
+        engine.link_delegation("a", "b", "s1", "b")
+        engine.link_delegation("b", "a", "s1", "a")
+
+        assert engine.execution_order() == ["a", "b"]
+
     def test_to_dict(self):
         engine = DistributedReplayEngine()
         engine.add_agent_trace("agent-a", self._make_trace("agent-a"))
