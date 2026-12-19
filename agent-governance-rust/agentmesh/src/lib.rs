@@ -214,11 +214,17 @@ impl AgentMeshClient {
     /// the store is unavailable, damaged, conflicted, or the lock times out.
     /// Memory-only loggers behave as in the infallible path.
     ///
-    /// The store is checked before policy evaluation, so a refusal caused by
-    /// an unavailable store does not spend policy quota (for example a
-    /// `rate_limit` allowance) and emits no telemetry event. An outage that
-    /// begins between that check and the append itself is still reported by
-    /// the append; in that rare race the policy decision has been spent.
+    /// Storage readiness is checked before policy evaluation, so a refusal
+    /// detected there (closed, damaged, conflicted, buffered pending entries,
+    /// or lock unavailable) does not spend policy quota and emits no telemetry.
+    ///
+    /// That check is not a write guarantee. A read-only store or a full disk
+    /// with no pending entries can pass it; policy evaluation then runs and may
+    /// consume rate-limit quota, and the subsequent append fails. Lock
+    /// contention can end the same way: the check succeeds, but the append
+    /// cannot complete. In those cases the call returns a storage error and no
+    /// successful audit telemetry is emitted, but policy quota may already have
+    /// been consumed.
     pub fn try_execute_with_governance(
         &self,
         action: &str,

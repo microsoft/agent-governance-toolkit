@@ -29,7 +29,7 @@ pub fn run(cmd: AuditCommand) -> Result<(), CliError> {
 /// Read and deserialize an audit log file, mapping IO/parse errors to fail-closed.
 ///
 /// Accepts the `export_json` array and the durable store's JSONL form (one
-/// `AuditEntry` per line, blank lines ignored).
+/// `AuditEntry` per line). Blank lines are rejected.
 fn load(path: &str) -> Result<Vec<AuditEntry>, CliError> {
     let data = fs::read_to_string(path)
         .map_err(|err| CliError::failure(format!("cannot read audit file '{path}': {err}")))?;
@@ -61,12 +61,6 @@ fn load(path: &str) -> Result<Vec<AuditEntry>, CliError> {
         if line.trim().is_empty() {
             return Err(CliError::failure(format!(
                 "invalid audit log '{path}' at line {}: blank line",
-                index + 1
-            )));
-        }
-        if line.ends_with('\r') {
-            return Err(CliError::failure(format!(
-                "invalid audit log '{path}' at line {}: CRLF line endings are not supported",
                 index + 1
             )));
         }

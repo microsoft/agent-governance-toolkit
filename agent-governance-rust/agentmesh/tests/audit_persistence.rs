@@ -1425,6 +1425,78 @@ fn governed_path_fails_closed_when_audit_store_is_unavailable() {
 }
 
 #[test]
+fn governed_call_recovers_pending_entry_after_store_becomes_writable() {
+    let (_dir, path) = temp_store();
+    let mut client = AgentMeshClient::new("agent-1").expect("client");
+    client.audit = AuditLogger::with_store(&path).expect("open");
+    client
+        .try_execute_with_governance("data.read", None)
+        .expect("first");
+
+    // Make the store read-only so the next direct log becomes pending.
+    set_readonly(&path, true);
+    let pending = client.audit.log("agent-1", "blocked.action", "deny");
+    assert_eq!(client.audit.entry_status(pending.seq), Some(EntryStatus::Pending));
+
+    set_readonly(&path, false);
+    let ok = client
+        .try_execute_with_governance("data.read", None)
+        .expect("governed call should recover pending entry");
+    assert!(ok.allowed);
+    assert!(client.audit.verify());
+    let log = std::fs::read_to_string(&path).expect("read store");
+    assert!(log.contains("blocked.action"), "recovered pending entry should be persisted");
+    assert!(log.contains("data.read"));
+}
+
+#[test]
+fn read_only_store_refusal_still_consumes_rate_limit_quota() {
+    let (_dir, path) = temp_store();
+    let mut client = AgentMeshClient::new("agent-1").expect("client");
+    client.audit = AuditLogger::with_store(&path).expect("open");
+    let policy = r#"
+version: "1.0"
+agent: agent-1
+policies:
+  - name: limit
+    type: rate_limit
+    max_calls: 3
+    window: 60s
+    actions: ["*"]
+"#;
+    client.policy.load_from_yaml(policy).expect("policy");
+
+    client
+        .try_execute_with_governance("data.read", None)
+        .expect("first allowed call");
+
+    set_readonly(&path, true);
+    for i in 0..3 {
+        let err = client
+            .try_execute_with_governance("data.read", None)
+            .unwrap_err();
+        assert!(
+            matches!(err, PersistenceError::NotAllocated { .. }),
+            "refusal {i} should be storage error, got: {err}"
+        );
+    }
+
+    // No refused call was persisted.
+    let log = std::fs::read_to_string(&path).expect("read store");
+    assert_eq!(log.lines().count(), 1, "only the first successful call should be persisted");
+
+    set_readonly(&path, false);
+    let result = client
+        .try_execute_with_governance("data.read", None)
+        .expect("call after recovery should return a governance result");
+    assert!(
+        matches!(result.decision, agentmesh::PolicyDecision::RateLimited { .. }),
+        "quota should have been consumed by refused calls, got: {:?}",
+        result.decision
+    );
+}
+
+#[test]
 fn try_log_succeeds_for_a_memory_only_logger() {
     let logger = AuditLogger::new();
     let entry = logger

@@ -167,11 +167,12 @@ pub struct StoreOptions {
     /// as `Pending` until `repair()`/`resolve_conflicts()` runs (callers can
     /// still detect this through `persistence_mode()` and `verify()`).
     pub strict_open: bool,
-    /// Maximum time one store-lock acquisition waits before giving up and
-    /// recording the entry in memory as `Pending`. Default 5 seconds; a logger
-    /// also stops retrying the lock for a growing backoff after a failure,
-    /// so a held lock cannot stall every governed call. Size it to the store:
-    /// opening a large store holds the lock while it scans.
+    /// Maximum time one store-lock acquisition waits before giving up.
+    /// Default 5 seconds; a logger also stops retrying the lock for a growing
+    /// backoff after a failure, so a held lock cannot stall every governed call.
+    /// Size it to the store: opening a large store holds the lock while it scans.
+    /// A failed fail-closed append (`try_log`) returns an error instead of
+    /// retaining the entry as pending.
     pub lock_timeout: Duration,
 }
 
@@ -232,7 +233,7 @@ pub enum NotAllocatedReason {
     NoStore,
     /// Logger closed: further entries are not persisted.
     Closed,
-    /// Store unavailable (corrupt, locked, or I/O failure). Infallible
+    /// Store unavailable (locked or I/O failure). Infallible
     /// `log()` records the entry as `Pending` in memory; `try_log()` does not.
     Unavailable,
 }
@@ -253,7 +254,7 @@ impl fmt::Display for PersistenceError {
                 }
                 NotAllocatedReason::Unavailable => write!(
                     f,
-                    "durable logging requires a healthy audit store: store unavailable"
+                    "audit store is unavailable (locked or I/O failure)"
                 ),
             },
             PersistenceError::Closed => write!(f, "audit logger is closed"),

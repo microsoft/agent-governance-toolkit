@@ -585,11 +585,12 @@ impl AuditLogger {
     }
 
     /// Preflight for fail-closed governance paths: fail if a configured
-    /// store cannot currently accept an append (closed, damaged,
-    /// conflicted, pending entries outstanding, or lock unavailable).
-    /// Memory-only loggers always pass. This check and the subsequent write
-    /// are separate lock acquisitions, so an outage beginning between them
-    /// is still reported by `try_log` itself.
+    /// store cannot currently accept an append (closed, damaged, conflicted,
+    /// lock unavailable, or a pending backlog that cannot be drained).
+    /// Buffered pending entries are drained first when possible. Memory-only
+    /// loggers always pass. This check and the subsequent write are separate
+    /// lock acquisitions, so an outage beginning between them is still
+    /// reported by `try_log` itself.
     pub(crate) fn ensure_store_available(&self) -> Result<(), PersistenceError> {
         let Some(config) = self.persistence.as_ref() else {
             return Ok(());
@@ -611,7 +612,7 @@ impl AuditLogger {
             return Err(PersistenceError::Closed);
         }
         // Mirror the write path: re-anchor, adopt external appends, and drain
-        // one pending entry so a healthy store with buffered pendings is not
+        // buffered pending entries so a healthy store with pending records is not
         // reported unavailable.
         if state.pending > 0 && state.store_broken.is_none() && state.conflict_island.is_empty() {
             if let Err(detail) = sync_delta(config, &mut state, self.max_entries) {
@@ -637,9 +638,7 @@ impl AuditLogger {
         if Self::prepare_append(config, &mut state, self.max_entries, self.window()) {
             return Ok(());
         }
-        Err(if state.closed {
-            PersistenceError::Closed
-        } else if let Some(detail) = state.store_broken.clone() {
+        Err(if let Some(detail) = state.store_broken.clone() {
             PersistenceError::RepairRequired { detail }
         } else if !state.conflict_island.is_empty() {
             PersistenceError::ConflictUnresolved {
