@@ -215,8 +215,9 @@ impl AgentMeshClient {
     /// Memory-only loggers behave as in the infallible path.
     ///
     /// Storage readiness is checked before policy evaluation, so a refusal
-    /// detected there (closed, damaged, conflicted, buffered pending entries,
-    /// or lock unavailable) does not spend policy quota and emits no telemetry.
+    /// detected there (closed, damaged, conflicted, a pending backlog that
+    /// cannot be drained, or lock unavailable) does not spend policy quota and
+    /// emits no telemetry.
     ///
     /// That check is not a write guarantee. A read-only store or a full disk
     /// with no pending entries can pass it; policy evaluation then runs and may
