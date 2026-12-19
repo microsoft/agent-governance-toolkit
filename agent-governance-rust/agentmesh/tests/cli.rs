@@ -187,6 +187,72 @@ fn audit_json(n: u64) -> String {
 }
 
 #[test]
+fn audit_tail_reads_jsonl_store() {
+    // Given: a durable-store style JSONL file (one entry per line).
+    let tmp = TempDir::new().unwrap();
+    let array: Vec<serde_json::Value> = serde_json::from_str(&audit_json(3)).unwrap();
+    let jsonl: String = array.iter().map(|entry| format!("{entry}\n")).collect();
+    let path = write_fixture(&tmp, "audit.jsonl", &jsonl);
+
+    // When: `audit tail`.
+    // Then: exit 0 and every entry is read.
+    agentmesh()
+        .args(["audit", "tail", &path])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("agent-0"))
+        .stdout(predicate::str::contains("agent-2"));
+}
+
+#[test]
+fn audit_tail_malformed_jsonl_exit1() {
+    // Given: a JSONL file whose second line is not an entry.
+    let tmp = TempDir::new().unwrap();
+    let array: Vec<serde_json::Value> = serde_json::from_str(&audit_json(1)).unwrap();
+    let first = serde_json::to_string(&array[0]).unwrap();
+    let path = write_fixture(&tmp, "audit.jsonl", &format!("{first}\nnot-an-entry\n"));
+
+    // When/Then: fail closed with a structured, line-numbered error. On main
+    // this file is rejected by the array parser, so the line number proves
+    // the JSONL path produced the failure.
+    agentmesh()
+        .args(["audit", "tail", &path])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("at line 2"));
+}
+
+#[test]
+fn audit_tail_empty_jsonl_file_exit1() {
+    // Given: a truly empty file (distinct from the valid `[]` array).
+    let tmp = TempDir::new().unwrap();
+    let path = write_fixture(&tmp, "audit.jsonl", "");
+
+    // When/Then: fail closed — an empty file is malformed, not "no entries".
+    agentmesh()
+        .args(["audit", "tail", &path])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("error:"));
+}
+
+#[test]
+fn audit_tail_torn_jsonl_line_exit1() {
+    // Given: a JSONL store whose last line lost its trailing newline.
+    let tmp = TempDir::new().unwrap();
+    let array: Vec<serde_json::Value> = serde_json::from_str(&audit_json(1)).unwrap();
+    let line = serde_json::to_string(&array[0]).unwrap();
+    let path = write_fixture(&tmp, "audit.jsonl", &line);
+
+    // When/Then: fail closed, matching the library's torn-line scan.
+    agentmesh()
+        .args(["audit", "tail", &path])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("torn final line"));
+}
+
+#[test]
 fn audit_tail_last_n() {
     // Given: an audit file with 50 entries.
     // When: `audit tail --limit 5`.

@@ -58,12 +58,16 @@ policies:
     let client = AgentMeshClient::with_options("my-agent", opts)
         .expect("failed to create client");
 
-    // Run an action through the governance pipeline
-    let result = client.execute_with_governance("data.read", None);
+    // Fail closed: the action is refused if its audit record cannot be written.
+    let result = client
+        .try_execute_with_governance("data.read", None)
+        .expect("governed action with an audit record");
     println!("Decision: {:?}, Allowed: {}", result.decision, result.allowed);
 
     // Shell commands are denied
-    let result = client.execute_with_governance("shell:rm", None);
+    let result = client
+        .try_execute_with_governance("shell:rm", None)
+        .expect("governed action with an audit record");
     assert!(!result.allowed);
 
     // Audit chain is verifiable
@@ -127,7 +131,7 @@ let client = AgentMeshClient::with_options(
     },
 )?;
 
-let result = client.execute_with_governance("data.read", None);
+let result = client.try_execute_with_governance("data.read", None)?;
 assert!(result.allowed);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -398,7 +402,8 @@ Unified governance client combining all modules.
 |---|---|
 | `AgentMeshClient::new(agent_id)` | Create a client with defaults |
 | `AgentMeshClient::with_options(agent_id, opts)` | Create a client with custom config |
-| `client.execute_with_governance(action, context)` | Run action through governance pipeline |
+| `client.try_execute_with_governance(action, context)` | Run the governance pipeline, failing closed if the audit record cannot be written |
+| `client.execute_with_governance(action, context)` | Infallible pipeline; can proceed with no audit record when a store is unavailable |
 
 ### Policy (`policy.rs`)
 
@@ -487,9 +492,15 @@ SHA-256 hash-chained audit log for tamper detection.
 | Function / Method | Description |
 |---|---|
 | `AuditLogger::new()` | Create an audit logger |
-| `logger.log(agent_id, action, decision)` | Append an audit entry |
+| `AuditLogger::with_store(path)` | Create a logger backed by a durable JSONL audit store (`with_store_and_max_entries` / `with_store_and_options` variants) |
+| `logger.log(agent_id, action, decision)` | Append an audit entry (infallible; can be `Pending` in memory when a store is unavailable) |
+| `logger.try_log(agent_id, action, decision)` | Fail-closed append: returns `PersistenceError` instead of a `Pending` entry when the store cannot accept it |
 | `logger.log_with_skill_audit_metadata(...)` | Append trusted skill provenance and hash-only context snapshots |
+| `logger.log_durable(agent_id, action, decision)` | Append an entry and confirm it with `sync_all` before returning |
 | `logger.verify()` | Verify chain integrity |
+| `logger.flush()` / `logger.close()` | Persist pending entries / flush, then refuse further durable appends |
+| `logger.repair()` / `logger.resolve_conflicts(strategy)` | Repair a damaged store / resolve a conflict island |
+| `logger.persistence_mode()` / `logger.entry_status(seq)` | Observe logger- and per-entry persistence state |
 | `logger.get_entries(filter)` | Query entries by filter |
 
 Use `TrustedSkillMetadataSource::new(...)` only with framework-owned skill
@@ -500,6 +511,152 @@ hashes request payloads by default when present, parsing valid JSON structurally
 and hashing other payloads as strings. Payload skill fields are never trusted.
 Framework `GovernanceEvent` values themselves are not hash-chained; use
 `AuditLogger` when tamper-evident storage is required.
+
+#### Durable audit persistence (optional)
+
+The default logger is memory-only: `log()` never touches the filesystem.
+`AuditLogger::with_store(path)` attaches an append-only JSONL store guarded by
+a cross-process sidecar lock (`<path>.lock`, created on first use and never
+deleted).
+
+```rust
+use agentmesh::audit::{AuditLogger, PersistenceMode, StoreOptions};
+
+// Process A: opt in to durable persistence (the default stays memory-only).
+let logger = AuditLogger::with_store("var/audit.jsonl")?;
+logger.log("agent-1", "policy.evaluate", "allow"); // appended: Written
+logger.log_durable("agent-1", "policy.evaluate", "deny")?; // fsync'ed: Durable
+logger.close()?; // flush, then refuse further durable appends
+
+// Process B, after a restart: pre-restart entries are restored and verify.
+let logger = AuditLogger::with_store("var/audit.jsonl")?;
+assert!(logger.verify()); // hash chain covers pre-restart entries
+assert_eq!(logger.persistence_mode(), PersistenceMode::Healthy);
+
+// Power-loss durability for every append (at the cost of one fsync per entry):
+let mut options = StoreOptions::default();
+options.fsync_each_write = true;
+let logger = AuditLogger::with_store_and_options("var/audit.jsonl", None, options)?;
+```
+
+**Store layout** (all artifacts live beside the store file):
+
+| Path | Purpose |
+|---|---|
+| `<path>` | Append-only JSONL store: one entry per line, SHA-256 hash-chained |
+| `<path>.lock` | Cross-process sidecar lock; created on first use, never deleted |
+| `<path>.quarantine-<unix_ms>` | Invalid tail captured by `repair()`; preserved, never deleted by the SDK |
+| `<path>.quarantine-<unix_ms>.part` | In-flight or interrupted capture artifacts; classified and preserved |
+| `.<name>.rewrite-<pid>.tmp` | Hidden temp file for the atomic rewrite in `resolve_conflicts(Discard)` |
+
+On Unix the store, lock, and quarantine files are created owner-only
+(`0600`), an existing loose file is tightened on the next write, and a
+symlinked (or swapped) store or lock path is refused on every reopen. Lock
+acquisition is bounded (five seconds by default, configurable through
+`StoreOptions::lock_timeout`) and backs off after a failure, so another
+process holding the lock cannot stall `log()` on the governed path
+indefinitely.
+
+**Threat model.** The chain is unkeyed SHA-256 with no external anchor: it
+detects accidental damage and naive tampering, not an attacker who can rewrite
+the whole file. Anyone able to write the store can rewrite every line with
+recomputed hashes and the result verifies on a fresh open; rolling back to an
+older complete file also verifies; and a tail truncation landing exactly on a
+line boundary is indistinguishable from a shorter valid chain on a fresh open.
+What is detected: any damage or gap in the prefix, missing head lines (the
+first line must be genesis), a torn final line (including a missing trailing
+newline), and any edit that does not re-hash the whole chain. Against a local
+writer, key the chain (HMAC) or anchor the head hash outside the store; that is
+outside this release.
+
+**Startup and recovery.** Construction scans the store and accepts only lines
+that continue the hash chain from genesis: the first line must be the genesis
+entry (sequence 0, empty previous hash), so a store whose head lines were
+deleted fails closed as truncated at every in-memory window size. Entries
+restored from disk count as `Durable`. A corrupt or truncated store fails
+closed: `verify()` returns `false`, appends stay in memory as `Pending`, and no
+store bytes are modified until `repair()` quarantines the invalid tail and
+truncates it only after re-validation. A head-deleted store is refused by
+`repair()` instead: the remaining evidence is never destroyed and the chain is
+never silently re-rooted. `StoreOptions::strict_open` makes opening return
+`PersistenceError` instead of opening fail-closed. Entries written by another
+process while this logger was offline are adopted on the next durable
+operation. The memory-only default path never performs any I/O.
+
+**Concurrency.** Every durable operation acquires the sidecar lock before
+the in-process state lock (never the reverse). The store is designed for
+**one writer process at a time**: the sidecar lock coordinates sequential
+writers. A writer that cannot acquire the lock within `lock_timeout` keeps its
+entries in memory as `Pending` and backs off; when it retries, entries whose
+sequence numbers another writer has since taken are reported as a conflict
+island. Concurrent writers are therefore **best effort**, and high-contention
+multi-process workloads can lose entries that were never persisted — the
+supported writer model is being settled in #4715. Within one process, entries
+appended by another logger are adopted on the next durable operation: entries
+that fork off the accepted chain form a conflict island, reported by
+`conflicts()` (sorted by `(seq, hash)`) and `has_conflicts()`. While a conflict
+is unresolved, `flush()` and `log_durable()` refuse with `PersistenceError`.
+
+With a store attached:
+
+- `log()` stays infallible: it never returns an error when persistence is
+  unavailable. On a healthy store the entry is appended synchronously and
+  reported as `Written` (`Durable` with `StoreOptions::fsync_each_write`);
+  when the store is damaged, the logger is closed, a conflict is unresolved,
+  or pending entries could not be drained, the entry is still recorded in
+  memory as `Pending`. Pending entries are retried by later `log()` calls and
+  drained by `flush()`. Callers must inspect the persistence status
+  (`persistence_mode()`, `has_pending()`, `entry_status(seq)`) rather than
+  expect an error from `log()`.
+- `try_log()` is the fail-closed variant: with a store configured it returns
+  `PersistenceError` instead of an entry when the lock is unavailable, the
+  store is damaged or conflicted, or a write has no effect. Governance paths
+  that must not proceed without a written audit record should use
+  `AgentMeshClient::try_execute_with_governance`, which is built on it. A
+  successful call means the record is written to the store, not necessarily
+  synced (that requires `StoreOptions::fsync_each_write`). `try_log` waits up
+  to `lock_timeout` (5 s by default) for the store lock on every attempt so a
+  freed lock is picked up immediately. Memory-only loggers always succeed in
+  both variants.
+- `flush()` is additive-only and does not repair or truncate the store. It
+  persists outstanding pending entries and syncs the store, returning the number of
+  entries persisted.
+- `log_durable()` appends one entry and `sync_all`s it before returning, and
+  fails with `PersistenceError` when no durable entry can be allocated.
+- `close()` flushes and then refuses further durable appends; it is
+  idempotent, and a failed close leaves the logger open for repair and retry.
+- `verify()` additionally scans the store file and fails closed on damaged,
+  truncated, conflicted, or externally removed stores. It runs off-lock, so a
+  concurrent writer (or a concurrent `flush()` draining pending entries in the
+  same process) can cause a transient `false`; retry.
+- `repair()` quarantines invalid data before truncating a damaged tail, and
+  returns a `RestoreReport` listing every quarantined artifact with its
+  SHA-256, byte length, and origin. It refuses a head-deleted store; when the
+  damage starts at the first line (a torn write), the whole store is
+  quarantined and truncated to empty.
+  `resolve_conflicts(ConflictResolution::Discard)` explicitly quarantines and
+  removes a conflicting chain island from the active store.
+  `ConflictResolution::Refuse` reports the island without mutating the store.
+- A persistent logger that panics mid-update stays fail-closed until the next
+  store operation re-anchors it from disk. Memory-only loggers are not latched
+  by an unrelated panic: `verify()` reports the chain they actually hold.
+
+Observe state with `persistence_mode()`, `entry_status(seq)`, `has_pending()`,
+`has_conflicts()`, `is_closed()`, and `conflicts()`; failures of the explicit
+operations surface as `PersistenceError`.
+
+#### Known non-conformance: audit retention (§22.3)
+
+AUDIT-COMPLIANCE-1.0 §22.3 (`docs/specs/AUDIT-COMPLIANCE-1.0.md`, lines
+1861-1865) requires configurable retention periods, a 90-day default, and
+automatic purging of expired entries.
+
+Durable audit persistence is implemented (`AuditLogger::with_store`), but the
+Rust SDK still does not implement configurable retention or automatic purging:
+in-memory entries are bounded by `max_entries`, and persisted records —
+including quarantine artifacts created by `repair()` — accumulate on disk
+until an operator manages them explicitly. Retention support is tracked in
+https://github.com/microsoft/agent-governance-toolkit/issues/4721.
 
 ### Identity (`identity.rs`)
 
