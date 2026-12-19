@@ -594,6 +594,12 @@ impl AuditLogger {
         let Some(config) = self.persistence.as_ref() else {
             return Ok(());
         };
+        // Fast closed check before taking the sidecar lock: waiting the full
+        // lock timeout for a store that is already closed is wasted latency
+        // and hides the real reason from the caller.
+        if self.lock_state().closed {
+            return Err(PersistenceError::Closed);
+        }
         let _l0 =
             SidecarLock::acquire(&config.path, config.options.lock_timeout).map_err(|_| {
                 PersistenceError::NotAllocated {
@@ -604,10 +610,36 @@ impl AuditLogger {
         if state.closed {
             return Err(PersistenceError::Closed);
         }
+        // Mirror the write path: re-anchor, adopt external appends, and drain
+        // one pending entry so a healthy store with buffered pendings is not
+        // reported unavailable.
+        if state.pending > 0 && state.store_broken.is_none() && state.conflict_island.is_empty() {
+            if let Err(detail) = sync_delta(config, &mut state, self.max_entries) {
+                state.store_broken = Some(detail);
+            }
+        }
+        if state.pending > 0 && state.store_broken.is_none() && state.conflict_island.is_empty() {
+            let first_pending = state
+                .entries
+                .iter()
+                .find(|e| !state.on_disk_up_to.map(|u| e.seq <= u).unwrap_or(false))
+                .cloned();
+            if let Some(entry) = first_pending {
+                match append_entry_to_store(config, &mut state, &entry, true) {
+                    Ok(true) => {
+                        let _ = self.flush_locked(config, &mut state);
+                    }
+                    Ok(false) => {}
+                    Err(detail) => state.store_broken = Some(detail),
+                }
+            }
+        }
         if Self::prepare_append(config, &mut state, self.max_entries, self.window()) {
             return Ok(());
         }
-        Err(if let Some(detail) = state.store_broken.clone() {
+        Err(if state.closed {
+            PersistenceError::Closed
+        } else if let Some(detail) = state.store_broken.clone() {
             PersistenceError::RepairRequired { detail }
         } else if !state.conflict_island.is_empty() {
             PersistenceError::ConflictUnresolved {

@@ -228,6 +228,8 @@ impl AgentMeshClient {
         #[cfg(feature = "telemetry")]
         let policy_start = std::time::Instant::now();
         let decision = self.policy.evaluate(action, context);
+        #[cfg(feature = "telemetry")]
+        let policy_elapsed = policy_start.elapsed();
         let audit_entry = self
             .audit
             .try_log(&self.identity.did, action, decision.label())?;
@@ -237,7 +239,7 @@ impl AgentMeshClient {
                 &self.identity.did,
                 action,
                 &decision,
-                policy_start.elapsed(),
+                policy_elapsed,
             );
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.telemetry_sink.record_policy_evaluation(&event);
