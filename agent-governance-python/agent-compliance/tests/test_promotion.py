@@ -364,3 +364,62 @@ class TestPromotionChecker:
         assert "slo_compliance_gate" in gate_names
         assert "error_budget_gate" in gate_names
         assert "change_control_gate" in gate_names
+
+
+class TestFailClosedValidation:
+    @pytest.mark.parametrize("bad_value", [False, True, -1, 0.0, "0", float("nan")])
+    def test_security_scan_rejects_non_int_and_negative(self, bad_value):
+        ok, _ = _security_scan_check({"critical_vulns": bad_value})
+        assert ok is False
+
+    @pytest.mark.parametrize("bad_value", ["false", "no", "0", 1, [True]])
+    def test_boolean_gates_reject_truthy_non_booleans(self, bad_value):
+        assert _change_control_check({"has_approved_change_request": bad_value})[0] is False
+        assert _observability_check({"has_metrics": bad_value, "has_logging": True})[0] is False
+        assert _observability_check({"has_metrics": True, "has_logging": bad_value})[0] is False
+        assert _documentation_check({"has_readme": bad_value, "has_api_docs": True})[0] is False
+        assert _documentation_check({"has_readme": True, "has_api_docs": bad_value})[0] is False
+
+    @pytest.mark.parametrize("bad_num", [True, False, float("inf"), float("-inf"), float("nan")])
+    def test_numeric_gates_reject_booleans_and_non_finite(self, bad_num):
+        assert _test_coverage_check({"test_coverage": bad_num})[0] is False
+        assert _test_coverage_check({"test_coverage": 95, "test_coverage_threshold": bad_num})[0] is False
+        assert _slo_compliance_check({"slo_compliance_pct": bad_num, "slo_compliance_days": 30})[0] is False
+        assert _slo_compliance_check({"slo_compliance_pct": 99.9, "slo_compliance_days": bad_num})[0] is False
+        assert _trust_score_check({"trust_score": bad_num})[0] is False
+        assert _peer_review_check({"peer_reviews": bad_num, "peer_reviews_required": 1})[0] is False
+        assert _error_budget_check({"error_budget_remaining_pct": bad_num})[0] is False
+
+    def test_float_gates_reject_overflowing_int(self):
+        huge = 10**400
+        assert _test_coverage_check({"test_coverage": huge})[0] is False
+        assert _test_coverage_check({"test_coverage": 95, "test_coverage_threshold": huge})[0] is False
+        assert _slo_compliance_check({"slo_compliance_pct": huge, "slo_compliance_days": 30})[0] is False
+        assert _slo_compliance_check({"slo_compliance_pct": 99.9, "slo_compliance_days": huge})[0] is False
+        assert _trust_score_check({"trust_score": huge})[0] is False
+        assert _error_budget_check({"error_budget_remaining_pct": huge})[0] is False
+
+    def test_peer_review_rejects_negative_and_float(self):
+        assert _peer_review_check({"peer_reviews": -1, "peer_reviews_required": -1})[0] is False
+        assert _peer_review_check({"peer_reviews": 2.5, "peer_reviews_required": 2})[0] is False
+
+    def test_checker_blocks_fail_open_payload(self):
+        checker = PromotionChecker()
+        report = checker.check_promotion(
+            "agent-1",
+            MaturityLevel.BETA,
+            MaturityLevel.STABLE,
+            _full_pass_context(
+                critical_vulns=False,
+                has_approved_change_request="false",
+                trust_score=True,
+                slo_compliance_pct=float("inf"),
+            ),
+        )
+        assert report.overall_passed is False
+        assert set(report.blockers) == {
+            "security_scan_gate",
+            "change_control_gate",
+            "trust_score_gate",
+            "slo_compliance_gate",
+        }

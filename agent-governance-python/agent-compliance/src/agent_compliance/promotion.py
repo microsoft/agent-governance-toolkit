@@ -42,6 +42,7 @@ Usage::
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional
@@ -129,10 +130,30 @@ class PromotionReport:
 # ── Built-in gate check functions ──────────────────────────────
 
 
+def _as_finite_number(value: Any) -> Optional[float]:
+    """Return ``value`` as a finite float, rejecting booleans and NaN/Inf."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _as_non_negative_int(value: Any) -> Optional[int]:
+    """Return ``value`` as a non-negative int, rejecting booleans."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def _test_coverage_check(context: dict[str, Any]) -> tuple[bool, str]:
     """Requires minimum test coverage percentage."""
-    coverage = context.get("test_coverage", 0.0)
-    threshold = context.get("test_coverage_threshold", 80.0)
+    coverage = _as_finite_number(context.get("test_coverage", 0.0))
+    threshold = _as_finite_number(context.get("test_coverage_threshold", 80.0))
+    if coverage is None or threshold is None:
+        return False, "Test coverage or threshold must be a finite number"
     if coverage >= threshold:
         return True, f"Test coverage {coverage}% meets threshold {threshold}%"
     return False, f"Test coverage {coverage}% below threshold {threshold}%"
@@ -140,9 +161,12 @@ def _test_coverage_check(context: dict[str, Any]) -> tuple[bool, str]:
 
 def _security_scan_check(context: dict[str, Any]) -> tuple[bool, str]:
     """No critical vulnerabilities allowed."""
-    critical = context.get("critical_vulns", None)
-    if critical is None:
+    critical_raw = context.get("critical_vulns", None)
+    if critical_raw is None:
         return False, "Security scan results not provided"
+    critical = _as_non_negative_int(critical_raw)
+    if critical is None:
+        return False, "Invalid critical vulnerability count; expected non-negative int"
     if critical == 0:
         return True, "No critical vulnerabilities found"
     return False, f"{critical} critical vulnerability(ies) found"
@@ -150,10 +174,12 @@ def _security_scan_check(context: dict[str, Any]) -> tuple[bool, str]:
 
 def _slo_compliance_check(context: dict[str, Any]) -> tuple[bool, str]:
     """Meets SLO targets for a minimum number of days."""
-    pct = context.get("slo_compliance_pct", 0.0)
-    days = context.get("slo_compliance_days", 0)
-    min_pct = context.get("slo_min_pct", 99.0)
-    min_days = context.get("slo_min_days", 7)
+    pct = _as_finite_number(context.get("slo_compliance_pct", 0.0))
+    days = _as_finite_number(context.get("slo_compliance_days", 0))
+    min_pct = _as_finite_number(context.get("slo_min_pct", 99.0))
+    min_days = _as_finite_number(context.get("slo_min_days", 7))
+    if pct is None or days is None or min_pct is None or min_days is None:
+        return False, "SLO compliance metrics and targets must be finite numbers"
     if pct >= min_pct and days >= min_days:
         return True, f"SLO {pct}% for {days} days meets targets"
     reasons = []
@@ -166,8 +192,10 @@ def _slo_compliance_check(context: dict[str, Any]) -> tuple[bool, str]:
 
 def _trust_score_check(context: dict[str, Any]) -> tuple[bool, str]:
     """Minimum trust score threshold."""
-    score = context.get("trust_score", 0.0)
-    threshold = context.get("trust_score_threshold", 0.7)
+    score = _as_finite_number(context.get("trust_score", 0.0))
+    threshold = _as_finite_number(context.get("trust_score_threshold", 0.7))
+    if score is None or threshold is None:
+        return False, "Trust score or threshold must be a finite number"
     if score >= threshold:
         return True, f"Trust score {score} meets threshold {threshold}"
     return False, f"Trust score {score} below threshold {threshold}"
@@ -175,8 +203,10 @@ def _trust_score_check(context: dict[str, Any]) -> tuple[bool, str]:
 
 def _peer_review_check(context: dict[str, Any]) -> tuple[bool, str]:
     """At least N peer reviews completed."""
-    reviews = context.get("peer_reviews", 0)
-    required = context.get("peer_reviews_required", 2)
+    reviews = _as_non_negative_int(context.get("peer_reviews", 0))
+    required = _as_non_negative_int(context.get("peer_reviews_required", 2))
+    if reviews is None or required is None:
+        return False, "Peer review counts must be non-negative integers"
     if reviews >= required:
         return True, f"{reviews} peer review(s) — meets requirement of {required}"
     return False, f"Only {reviews} peer review(s); {required} required"
@@ -184,8 +214,10 @@ def _peer_review_check(context: dict[str, Any]) -> tuple[bool, str]:
 
 def _error_budget_check(context: dict[str, Any]) -> tuple[bool, str]:
     """Remaining error budget above threshold."""
-    remaining = context.get("error_budget_remaining_pct", 0.0)
-    threshold = context.get("error_budget_threshold", 20.0)
+    remaining = _as_finite_number(context.get("error_budget_remaining_pct", 0.0))
+    threshold = _as_finite_number(context.get("error_budget_threshold", 20.0))
+    if remaining is None or threshold is None:
+        return False, "Error budget or threshold must be a finite number"
     if remaining >= threshold:
         return True, f"Error budget {remaining}% above threshold {threshold}%"
     return False, f"Error budget {remaining}% below threshold {threshold}%"
@@ -193,8 +225,8 @@ def _error_budget_check(context: dict[str, Any]) -> tuple[bool, str]:
 
 def _observability_check(context: dict[str, Any]) -> tuple[bool, str]:
     """Metrics and logging must be configured."""
-    has_metrics = context.get("has_metrics", False)
-    has_logging = context.get("has_logging", False)
+    has_metrics = context.get("has_metrics", False) is True
+    has_logging = context.get("has_logging", False) is True
     missing = []
     if not has_metrics:
         missing.append("metrics")
@@ -207,8 +239,8 @@ def _observability_check(context: dict[str, Any]) -> tuple[bool, str]:
 
 def _documentation_check(context: dict[str, Any]) -> tuple[bool, str]:
     """README and API docs must be present."""
-    has_readme = context.get("has_readme", False)
-    has_api_docs = context.get("has_api_docs", False)
+    has_readme = context.get("has_readme", False) is True
+    has_api_docs = context.get("has_api_docs", False) is True
     missing = []
     if not has_readme:
         missing.append("README")
@@ -221,7 +253,7 @@ def _documentation_check(context: dict[str, Any]) -> tuple[bool, str]:
 
 def _change_control_check(context: dict[str, Any]) -> tuple[bool, str]:
     """Approved change request must exist."""
-    approved = context.get("has_approved_change_request", False)
+    approved = context.get("has_approved_change_request", False) is True
     if approved:
         return True, "Approved change request exists"
     return False, "No approved change request found"
