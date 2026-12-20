@@ -399,6 +399,39 @@ class TestFailClosedValidation:
         assert _trust_score_check({"trust_score": huge})[0] is False
         assert _error_budget_check({"error_budget_remaining_pct": huge})[0] is False
 
+    def test_numeric_gates_reject_negative_values_and_thresholds(self):
+        assert _test_coverage_check({"test_coverage": -5, "test_coverage_threshold": -10})[0] is False
+        assert _test_coverage_check({"test_coverage": 90, "test_coverage_threshold": -1})[0] is False
+        assert _slo_compliance_check(
+            {"slo_compliance_pct": -1, "slo_compliance_days": 30, "slo_min_pct": -5}
+        )[0] is False
+        assert _slo_compliance_check(
+            {"slo_compliance_pct": 99.9, "slo_compliance_days": -1, "slo_min_days": -5}
+        )[0] is False
+        assert _trust_score_check({"trust_score": -0.1, "trust_score_threshold": -0.5})[0] is False
+        assert _error_budget_check(
+            {"error_budget_remaining_pct": -5, "error_budget_threshold": -10}
+        )[0] is False
+
+    def test_numeric_gates_preserve_int_values_and_precision(self):
+        ok, reason = _test_coverage_check({"test_coverage": 95})
+        assert ok is True
+        assert "95%" in reason
+        assert "95.0%" not in reason
+
+        ok, reason = _slo_compliance_check(
+            {"slo_compliance_pct": 99.9, "slo_compliance_days": 30}
+        )
+        assert ok is True
+        assert "for 30 days" in reason
+        assert "30.0" not in reason
+
+        big = 2**53
+        assert _test_coverage_check({"test_coverage": big, "test_coverage_threshold": big + 1})[0] is False
+        assert _slo_compliance_check(
+            {"slo_compliance_pct": 99.9, "slo_compliance_days": big, "slo_min_days": big + 1}
+        )[0] is False
+
     def test_peer_review_rejects_negative_and_float(self):
         assert _peer_review_check({"peer_reviews": -1, "peer_reviews_required": -1})[0] is False
         assert _peer_review_check({"peer_reviews": 2.5, "peer_reviews_required": 2})[0] is False

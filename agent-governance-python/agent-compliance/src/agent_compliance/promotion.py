@@ -130,15 +130,14 @@ class PromotionReport:
 # ── Built-in gate check functions ──────────────────────────────
 
 
-def _as_finite_number(value: Any) -> Optional[float]:
-    """Return ``value`` as a finite float, rejecting booleans and NaN/Inf."""
+def _is_valid_non_negative_number(value: Any) -> bool:
+    """Return ``True`` if ``value`` is a finite, non-negative int or float (not bool)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
+        return False
     try:
-        num = float(value)
+        return math.isfinite(value) and value >= 0
     except OverflowError:
-        return None
-    return num if math.isfinite(num) else None
+        return False
 
 
 def _as_non_negative_int(value: Any) -> Optional[int]:
@@ -150,10 +149,13 @@ def _as_non_negative_int(value: Any) -> Optional[int]:
 
 def _test_coverage_check(context: dict[str, Any]) -> tuple[bool, str]:
     """Requires minimum test coverage percentage."""
-    coverage = _as_finite_number(context.get("test_coverage", 0.0))
-    threshold = _as_finite_number(context.get("test_coverage_threshold", 80.0))
-    if coverage is None or threshold is None:
-        return False, "Test coverage or threshold must be a finite number"
+    coverage = context.get("test_coverage", 0.0)
+    threshold = context.get("test_coverage_threshold", 80.0)
+    if not (
+        _is_valid_non_negative_number(coverage)
+        and _is_valid_non_negative_number(threshold)
+    ):
+        return False, "Test coverage and threshold must be non-negative finite numbers"
     if coverage >= threshold:
         return True, f"Test coverage {coverage}% meets threshold {threshold}%"
     return False, f"Test coverage {coverage}% below threshold {threshold}%"
@@ -174,12 +176,20 @@ def _security_scan_check(context: dict[str, Any]) -> tuple[bool, str]:
 
 def _slo_compliance_check(context: dict[str, Any]) -> tuple[bool, str]:
     """Meets SLO targets for a minimum number of days."""
-    pct = _as_finite_number(context.get("slo_compliance_pct", 0.0))
-    days = _as_finite_number(context.get("slo_compliance_days", 0))
-    min_pct = _as_finite_number(context.get("slo_min_pct", 99.0))
-    min_days = _as_finite_number(context.get("slo_min_days", 7))
-    if pct is None or days is None or min_pct is None or min_days is None:
-        return False, "SLO compliance metrics and targets must be finite numbers"
+    pct = context.get("slo_compliance_pct", 0.0)
+    days = context.get("slo_compliance_days", 0)
+    min_pct = context.get("slo_min_pct", 99.0)
+    min_days = context.get("slo_min_days", 7)
+    if not (
+        _is_valid_non_negative_number(pct)
+        and _is_valid_non_negative_number(days)
+        and _is_valid_non_negative_number(min_pct)
+        and _is_valid_non_negative_number(min_days)
+    ):
+        return (
+            False,
+            "SLO compliance metrics and targets must be non-negative finite numbers",
+        )
     if pct >= min_pct and days >= min_days:
         return True, f"SLO {pct}% for {days} days meets targets"
     reasons = []
@@ -192,10 +202,13 @@ def _slo_compliance_check(context: dict[str, Any]) -> tuple[bool, str]:
 
 def _trust_score_check(context: dict[str, Any]) -> tuple[bool, str]:
     """Minimum trust score threshold."""
-    score = _as_finite_number(context.get("trust_score", 0.0))
-    threshold = _as_finite_number(context.get("trust_score_threshold", 0.7))
-    if score is None or threshold is None:
-        return False, "Trust score or threshold must be a finite number"
+    score = context.get("trust_score", 0.0)
+    threshold = context.get("trust_score_threshold", 0.7)
+    if not (
+        _is_valid_non_negative_number(score)
+        and _is_valid_non_negative_number(threshold)
+    ):
+        return False, "Trust score and threshold must be non-negative finite numbers"
     if score >= threshold:
         return True, f"Trust score {score} meets threshold {threshold}"
     return False, f"Trust score {score} below threshold {threshold}"
@@ -214,10 +227,13 @@ def _peer_review_check(context: dict[str, Any]) -> tuple[bool, str]:
 
 def _error_budget_check(context: dict[str, Any]) -> tuple[bool, str]:
     """Remaining error budget above threshold."""
-    remaining = _as_finite_number(context.get("error_budget_remaining_pct", 0.0))
-    threshold = _as_finite_number(context.get("error_budget_threshold", 20.0))
-    if remaining is None or threshold is None:
-        return False, "Error budget or threshold must be a finite number"
+    remaining = context.get("error_budget_remaining_pct", 0.0)
+    threshold = context.get("error_budget_threshold", 20.0)
+    if not (
+        _is_valid_non_negative_number(remaining)
+        and _is_valid_non_negative_number(threshold)
+    ):
+        return False, "Error budget and threshold must be non-negative finite numbers"
     if remaining >= threshold:
         return True, f"Error budget {remaining}% above threshold {threshold}%"
     return False, f"Error budget {remaining}% below threshold {threshold}%"
