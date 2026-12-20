@@ -10,6 +10,7 @@ Supports plugin types: policy_template, integration, agent, validator.
 from __future__ import annotations
 
 import enum
+import json
 import logging
 from pathlib import Path
 from typing import Optional
@@ -62,6 +63,21 @@ class PluginManifest(BaseModel):
         None, description="Minimum AgentMesh version required"
     )
     signature: Optional[str] = Field(None, description="Base64-encoded Ed25519 signature")
+    organization: str | None = Field(
+        None,
+        description="Owning organization (None = global/shared plugin)",
+    )
+    artifact_url: str | None = Field(
+        None,
+        description="URL to download the plugin artifact archive (.zip). "
+        "When set, install() downloads, verifies, and unpacks the archive.",
+    )
+    artifact_sha256: str | None = Field(
+        None,
+        description="Expected SHA-256 hex digest of the artifact archive. "
+        "Must be set when artifact_url is set; included in signable_bytes() "
+        "so the Ed25519 signature binds both the manifest and the artifact.",
+    )
 
     @field_validator("name")
     @classmethod
@@ -95,10 +111,25 @@ class PluginManifest(BaseModel):
         return v
 
     def signable_bytes(self) -> bytes:
-        """Return the canonical bytes used for signing (excludes signature field)."""
+        """Return the canonical bytes used for signing (excludes signature field).
+
+        Uses JSON with ``sort_keys=True``, ASCII-safe escaping, no
+        whitespace, and ``allow_nan=False`` so the output is byte-identical
+        across machines, Python builds, and YAML library versions.  This is
+        the same canonicalization as ``agent_marketplace.manifest``; the
+        prior ``yaml.dump(..., sort_keys=True)`` path emitted Python-specific
+        tags (``!!python/object/apply:...``) and varied with PyYAML release,
+        so a manifest signed through one implementation did not verify
+        through the other.
+        """
         data = self.model_dump(exclude={"signature"})
-        # Deterministic YAML serialization
-        return yaml.dump(data, sort_keys=True).encode()
+        return json.dumps(
+            data,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")
 
 
 def load_manifest(path: Path) -> PluginManifest:

@@ -55,6 +55,19 @@ class PluginManifest(BaseModel):
     dependencies: list[str] = Field(default_factory=list)
     min_agentmesh_version: Optional[str] = Field(None)
     signature: Optional[str] = Field(None)
+    organization: str | None = Field(
+        None,
+        description="Owning organization (None = global/shared plugin)",
+    )
+    artifact_url: str | None = Field(
+        None,
+        description="URL to download the plugin artifact archive (.zip).",
+    )
+    artifact_sha256: str | None = Field(
+        None,
+        description="Expected SHA-256 hex digest of the plugin artifact archive. "
+        "Included in signable_bytes() so the signature binds the artifact.",
+    )
 
     @field_validator("name")
     @classmethod
@@ -86,8 +99,21 @@ class PluginManifest(BaseModel):
         return v
 
     def signable_bytes(self) -> bytes:
+        """Return the canonical bytes used for signing (excludes signature field).
+
+        Mirrors ``agent_marketplace.manifest.PluginManifest.signable_bytes``:
+        sorted-key JSON with no whitespace and ASCII-safe escaping so the
+        standalone fallback produces byte-identical preimages to the
+        canonical implementation.
+        """
         data = self.model_dump(exclude={"signature"})
-        return yaml.dump(data, sort_keys=True).encode()
+        return json.dumps(
+            data,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")
 
 
 def load_manifest(path: Path) -> PluginManifest:

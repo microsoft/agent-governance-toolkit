@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 """Tests for AgentMesh Plugin Marketplace."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -95,6 +96,71 @@ class TestPluginManifest:
         m1 = _make_manifest()
         m2 = _make_manifest(signature="abc123")
         assert m1.signable_bytes() == m2.signable_bytes()
+
+    def test_signable_bytes_is_canonical_json(self) -> None:
+        """Regression: the fallback copies used yaml.dump(sort_keys=True),
+        which embeds Python-specific tags and varies with PyYAML release, so
+        signatures did not verify against manifests signed through
+        agent_marketplace. The canonical preimage is JSON (RFC 8259 subset):
+        sorted keys, no whitespace, ASCII-safe escaping.
+        """
+        encoded = _make_manifest().signable_bytes()
+
+        # yaml.dump output is not parseable as JSON; this must not raise.
+        decoded = json.loads(encoded.decode("ascii"))
+        assert decoded["name"] == "test-plugin"
+        assert "signature" not in decoded
+        assert encoded == json.dumps(
+            decoded,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")
+
+    def test_signable_bytes_digest_is_pinned(self) -> None:
+        """Pins the signed preimage to sha256(4fe8a9a3...).
+
+        Any change to the serialization (or to the manifest field set, since
+        null-valued optional fields are included) changes every existing
+        signature and must be treated as a breaking format change.
+        """
+        m = _make_manifest(
+            name="example-validator",
+            version="1.0.0",
+            description="Example plugin",
+            author="alice@example.com",
+            plugin_type=PluginType.VALIDATOR,
+        )
+        assert (
+            hashlib.sha256(m.signable_bytes()).hexdigest()
+            == "4fe8a9a3b6ce28041d41f9b9581343c30da5554d54cdd333ca25478f6b3182a9"
+        )
+
+    def test_signable_bytes_matches_agent_marketplace(self) -> None:
+        """Cross-package pin: the standalone fallback and the canonical
+        implementation must sign the same bytes for the same manifest.
+
+        Skipped when agent_marketplace is not installed; the pinned digest
+        above covers that case.
+        """
+        agent_marketplace = pytest.importorskip("agent_marketplace")
+
+        ours = _make_manifest(
+            name="example-validator",
+            version="1.0.0",
+            description="Example plugin",
+            author="alice@example.com",
+            plugin_type=PluginType.VALIDATOR,
+        )
+        theirs = agent_marketplace.PluginManifest(
+            name="example-validator",
+            version="1.0.0",
+            description="Example plugin",
+            author="alice@example.com",
+            plugin_type=agent_marketplace.PluginType.VALIDATOR,
+        )
+        assert ours.signable_bytes() == theirs.signable_bytes()
 
 
 class TestManifestIO:
