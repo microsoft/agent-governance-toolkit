@@ -277,6 +277,76 @@ class TestOrgResetAfterKill:
         allowed, reason = guard.check_task("bot-new", estimated_cost=0.01)
         assert allowed is False
 
+    def test_reset_daily_does_not_clear_org_kill(self):
+        guard = CostGuard(
+            per_task_limit=1000.0,
+            per_agent_daily_limit=10000.0,
+            org_monthly_budget=100.0,
+            auto_throttle=True,
+            kill_switch_threshold=0.95,
+        )
+        guard.record_cost("bot-1", "t1", 96.0)
+        guard.reset_daily()
+
+        allowed, reason = guard.check_task("bot-1", estimated_cost=0.01)
+        assert allowed is False
+        assert "organization" in reason.lower()
+
+    def test_reset_monthly_clears_org_kill(self):
+        guard = CostGuard(
+            per_task_limit=1000.0,
+            per_agent_daily_limit=10000.0,
+            org_monthly_budget=100.0,
+            auto_throttle=True,
+            kill_switch_threshold=0.95,
+        )
+        guard.record_cost("bot-1", "t1", 96.0)  # 96% org -> kill
+        guard.get_budget("bot-2")  # existing agent, also killed by the org switch
+        assert guard.check_task("bot-1", estimated_cost=0.01)[0] is False
+
+        guard.reset_monthly()
+
+        assert guard.org_spent_month == 0.0
+        assert guard.org_remaining_month == 100.0
+        assert guard.get_budget("bot-2").killed is False
+        assert guard.check_task("bot-2", estimated_cost=1.0) == (True, "ok")
+        assert guard.check_task("bot-new", estimated_cost=1.0) == (True, "ok")
+        # Daily spend is untouched by a monthly reset.
+        assert guard.get_budget("bot-1").spent_today_usd == 96.0
+
+    def test_reset_monthly_keeps_daily_kill(self):
+        guard = CostGuard(
+            per_task_limit=1000.0,
+            per_agent_daily_limit=10.0,
+            org_monthly_budget=10000.0,
+            auto_throttle=True,
+            kill_switch_threshold=0.95,
+        )
+        guard.record_cost("bot-1", "t1", 9.6)  # 96% of daily -> agent kill
+        assert guard.get_budget("bot-1").killed is True
+
+        guard.reset_monthly()
+
+        assert guard.get_budget("bot-1").killed is True
+        assert guard.check_task("bot-1", estimated_cost=0.01)[0] is False
+
+    def test_org_kill_switch_fires_again_after_reset_monthly(self):
+        guard = CostGuard(
+            per_task_limit=1000.0,
+            per_agent_daily_limit=10000.0,
+            org_monthly_budget=100.0,
+            auto_throttle=True,
+            kill_switch_threshold=0.95,
+        )
+        guard.record_cost("bot-1", "t1", 96.0)
+        guard.reset_monthly()
+        guard.reset_daily()
+
+        alerts = guard.record_cost("bot-1", "t2", 96.0)
+
+        assert any("Org budget kill switch" in a.message for a in alerts)
+        assert guard.check_task("bot-1", estimated_cost=0.01)[0] is False
+
     def test_multiple_resets_work(self):
         """Reset daily can be called multiple times without error."""
         guard = CostGuard(
