@@ -10,7 +10,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Agents.AI" Version="1.3.0" />
-    <PackageReference Include="YamlDotNet" Version="17.0.1" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
     <Compile Include="..\..\shared-dotnet\DemoCommon.cs" Link="DemoCommon.cs" />
   </ItemGroup>
 
