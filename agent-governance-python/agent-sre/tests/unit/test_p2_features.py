@@ -62,6 +62,17 @@ class TestDistributedReplay:
 
         assert engine.execution_order() == ["a", "b"]
 
+    def test_agents_after_cycle_follow_their_callers(self):
+        engine = DistributedReplayEngine()
+        for name in ("d", "c", "a", "b"):
+            engine.add_agent_trace(name, self._make_trace(name, name))
+        for caller, worker in (("a", "b"), ("b", "a"), ("b", "c"), ("c", "d")):
+            engine.link_delegation(caller, worker, "s1", worker)
+
+        order = engine.execution_order()
+        assert sorted(order) == ["a", "b", "c", "d"]
+        assert order.index("b") < order.index("c") < order.index("d")
+
     def test_to_dict(self):
         engine = DistributedReplayEngine()
         engine.add_agent_trace("agent-a", self._make_trace("agent-a"))

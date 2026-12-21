@@ -274,7 +274,10 @@ class DistributedReplayEngine:
         return diffs
 
     def execution_order(self) -> list[str]:
-        """Order registered agents after all their delegators."""
+        """Order registered agents after every agent that delegates to them.
+
+        Each agent appears once. Only links within a cycle may run in reverse.
+        """
         pending = dict.fromkeys(self._agent_traces, 0)
         delegates: dict[str, list[str]] = {agent: [] for agent in self._agent_traces}
         for link in self._delegation_links:
@@ -292,8 +295,28 @@ class DistributedReplayEngine:
                 if pending[delegate] == 0:
                     ready.append(delegate)
 
-        # Keep agents blocked by cycles in registration order.
-        order.extend(agent for agent, count in pending.items() if count > 0)
+        if len(order) == len(pending):
+            return order
+
+        # A cycle also blocks agents downstream. Visit the remaining graph in
+        # depth-first order and reverse the finish order to keep those links.
+        blocked = {agent for agent, count in pending.items() if count}
+        finished: list[str] = []
+        for start in pending:
+            if start not in blocked:
+                continue
+            blocked.remove(start)
+            stack = [(start, iter(delegates[start]))]
+            while stack:
+                agent, children = stack[-1]
+                child = next(children, None)
+                if child is None:
+                    finished.append(agent)
+                    stack.pop()
+                elif child in blocked:
+                    blocked.remove(child)
+                    stack.append((child, iter(delegates[child])))
+        order.extend(reversed(finished))
         return order
 
     def to_dict(self) -> dict[str, Any]:
