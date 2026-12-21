@@ -30,6 +30,12 @@ logger = logging.getLogger(__name__)
 MANIFEST_FILENAME = "agent-plugin.yaml"
 
 
+# Fields that ``agent_marketplace.PluginManifest`` signs and this schema does
+# not have. ``signable_bytes`` emits them as null so both packages sign the
+# same bytes for a manifest that sets none of them.
+_SIGNED_FIELDS_NOT_IN_SCHEMA = ("artifact_sha256", "artifact_url", "organization")
+
+
 class MarketplaceError(Exception):
     """Errors related to the plugin marketplace."""
 
@@ -55,19 +61,6 @@ class PluginManifest(BaseModel):
     dependencies: list[str] = Field(default_factory=list)
     min_agentmesh_version: Optional[str] = Field(None)
     signature: Optional[str] = Field(None)
-    organization: str | None = Field(
-        None,
-        description="Owning organization (None = global/shared plugin)",
-    )
-    artifact_url: str | None = Field(
-        None,
-        description="URL to download the plugin artifact archive (.zip).",
-    )
-    artifact_sha256: str | None = Field(
-        None,
-        description="Expected SHA-256 hex digest of the plugin artifact archive. "
-        "Included in signable_bytes() so the signature binds the artifact.",
-    )
 
     @field_validator("name")
     @classmethod
@@ -101,12 +94,17 @@ class PluginManifest(BaseModel):
     def signable_bytes(self) -> bytes:
         """Return the canonical bytes used for signing (excludes signature field).
 
-        Mirrors ``agent_marketplace.manifest.PluginManifest.signable_bytes``:
-        sorted-key JSON with no whitespace and ASCII-safe escaping so the
-        standalone fallback produces byte-identical preimages to the
-        canonical implementation.
+        Same form as ``agent_marketplace.PluginManifest.signable_bytes``:
+        sorted-key JSON with no whitespace and ASCII-safe escaping, so the
+        standalone fallback produces the same bytes as the canonical
+        implementation. ``organization``, ``artifact_url`` and
+        ``artifact_sha256`` exist only in the ``agent_marketplace`` schema and
+        are signed here as null, so the bytes match when the manifest leaves
+        them unset; a manifest that sets any of them fails verification here.
         """
         data = self.model_dump(exclude={"signature"})
+        for field in _SIGNED_FIELDS_NOT_IN_SCHEMA:
+            data.setdefault(field, None)
         return json.dumps(
             data,
             sort_keys=True,

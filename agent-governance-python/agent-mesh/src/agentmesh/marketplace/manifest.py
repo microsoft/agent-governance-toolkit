@@ -24,6 +24,11 @@ logger = logging.getLogger(__name__)
 
 MANIFEST_FILENAME = "agent-plugin.yaml"
 
+# Fields that ``agent_marketplace.PluginManifest`` signs and this schema does
+# not have. ``signable_bytes`` emits them as null so both packages sign the
+# same bytes for a manifest that sets none of them.
+_SIGNED_FIELDS_NOT_IN_SCHEMA = ("artifact_sha256", "artifact_url", "organization")
+
 
 class PluginType(str, enum.Enum):
     """Supported plugin types."""
@@ -63,21 +68,6 @@ class PluginManifest(BaseModel):
         None, description="Minimum AgentMesh version required"
     )
     signature: Optional[str] = Field(None, description="Base64-encoded Ed25519 signature")
-    organization: str | None = Field(
-        None,
-        description="Owning organization (None = global/shared plugin)",
-    )
-    artifact_url: str | None = Field(
-        None,
-        description="URL to download the plugin artifact archive (.zip). "
-        "When set, install() downloads, verifies, and unpacks the archive.",
-    )
-    artifact_sha256: str | None = Field(
-        None,
-        description="Expected SHA-256 hex digest of the artifact archive. "
-        "Must be set when artifact_url is set; included in signable_bytes() "
-        "so the Ed25519 signature binds both the manifest and the artifact.",
-    )
 
     @field_validator("name")
     @classmethod
@@ -113,16 +103,22 @@ class PluginManifest(BaseModel):
     def signable_bytes(self) -> bytes:
         """Return the canonical bytes used for signing (excludes signature field).
 
-        Uses JSON with ``sort_keys=True``, ASCII-safe escaping, no
-        whitespace, and ``allow_nan=False`` so the output is byte-identical
-        across machines, Python builds, and YAML library versions.  This is
-        the same canonicalization as ``agent_marketplace.manifest``; the
-        prior ``yaml.dump(..., sort_keys=True)`` path emitted Python-specific
-        tags (``!!python/object/apply:...``) and varied with PyYAML release,
-        so a manifest signed through one implementation did not verify
-        through the other.
+        The bytes are JSON with ``sort_keys=True``, no whitespace, ASCII
+        escaping and ``allow_nan=False``, encoded as ASCII — the same form
+        ``agent_marketplace.PluginManifest.signable_bytes`` produces, so a
+        signature made through either package verifies through the other.
+        The earlier ``yaml.dump(..., sort_keys=True)`` output was not stable
+        across PyYAML releases and never matched ``agent_marketplace``.
+
+        ``agent_marketplace`` also signs ``organization``, ``artifact_url``
+        and ``artifact_sha256``. This schema does not have those fields, so
+        they are signed here as null: the bytes match when a manifest leaves
+        all three unset, and a manifest that sets any of them fails
+        verification here (it must be verified with ``agent_marketplace``).
         """
         data = self.model_dump(exclude={"signature"})
+        for field in _SIGNED_FIELDS_NOT_IN_SCHEMA:
+            data.setdefault(field, None)
         return json.dumps(
             data,
             sort_keys=True,
