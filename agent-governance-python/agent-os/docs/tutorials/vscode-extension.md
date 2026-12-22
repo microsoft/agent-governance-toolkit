@@ -574,7 +574,7 @@ If the extension feels slow:
 
 - **Documentation**: [the AGT documentation site](https://microsoft.github.io/agent-governance-toolkit/)
 - **Issues**: [github.com/microsoft/agent-governance-toolkit/issues](https://github.com/microsoft/agent-governance-toolkit/issues)
-- **Discord**: Join our community for real-time help
+- **Discussions**: [GitHub Discussions](https://github.com/microsoft/agent-governance-toolkit/discussions)
 
 ---
 

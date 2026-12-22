@@ -67,6 +67,11 @@ AKIAFAKEFORTEST
 AKIAAAAAAAAAAAAAAAAA
 AKIAIOSFODNN
 AKIAXXXX
+cbrn
+cipa
+deidentification
+explainability
+ferpa
 fooghp
 AKIDEXAMPLE
 APIM
@@ -153,6 +158,7 @@ FFDH
 FIPS
 FLUSHALL
 FLUSHDB
+FROBNICATE
 Fatalf
 Fernet
 Fpkg
@@ -167,6 +173,7 @@ GRPC
 Gazetted
 Ghanaian
 GitHub
+roleplay
 thatjosh
 execdir
 ionice
@@ -230,6 +237,7 @@ NIDA
 NIN
 NNNN
 NONPY
+NOSYSTEM
 Nanvix
 NemoClaw
 Nemotron
@@ -341,6 +349,7 @@ achat
 addinfourl
 addinivalue
 addoption
+addrolemember
 adtech
 aenter
 aexit
@@ -942,6 +951,7 @@ pyupgrade
 pyyaml
 qualname
 quickstarts
+quotepath
 randint
 readouterr
 readwrite
@@ -1359,3 +1369,13 @@ ndjson
 dataschema
 disp
 gitops
+polynomially
+subpattern
+unevaluable
+# --- MCP server identity terms (PR #4529) ---
+afetch
+aresolve
+deadbeefdeadbeef
+gaierror
+getaddrinfo
+sockaddr
