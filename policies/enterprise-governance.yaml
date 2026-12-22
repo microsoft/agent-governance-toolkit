@@ -1,0 +1,34 @@
+apiVersion: governance.toolkit/v1
+version: "1.0"
+name: enterprise-governance
+description: Deny-by-default policy for the enterprise governance API.
+agents:
+  - "*"
+default_action: deny
+rules:
+  - name: block-destructive-actions
+    condition: "action.type in ['drop', 'delete', 'truncate', 'hr.delete_employee', 'finance.delete_transaction', 'support.delete_ticket']"
+    action: deny
+    description: "Block destructive operations."
+    stage: pre_tool
+    priority: 100
+  - name: block-unauthorized-data-access
+    condition: "action.type == 'access_sensitive_data'"
+    action: deny
+    description: "Block direct access to sensitive data."
+    stage: pre_tool
+    priority: 90
+  - name: require-approval-for-sensitive-actions
+    condition: "action.type in ['finance.issue_payment', 'finance.refund', 'hr.update_compensation', 'support.send_external_email']"
+    action: require_approval
+    approvers:
+      - admin
+    description: "Require an authorized administrator to approve this action."
+    stage: pre_tool
+    priority: 80
+  - name: allow-approved-read-actions
+    condition: "action.type in ['hr.read_employee', 'finance.view_balance', 'support.read_ticket', 'read_public_data']"
+    action: allow
+    description: "Allow explicitly listed read-only actions."
+    stage: pre_tool
+    priority: 10

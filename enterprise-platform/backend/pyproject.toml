@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=75.8.0,<76.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "enterprise-governance-backend"
+version = "0.1.0"
+description = "AGT-backed enterprise agent governance REST API"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+  "agent-governance-toolkit-core>=4.1.0,<5.0.0",
+  "fastapi>=0.115.14,<0.116.0",
+  "psycopg[binary]>=3.2.9,<3.3.0",
+  "python-dotenv>=1.1.1,<1.2.0",
+  "SQLAlchemy>=2.0.41,<2.1.0",
+  "uvicorn>=0.34.3,<0.35.0",
+]
+
+[project.optional-dependencies]
+test = [
+  "httpx>=0.28.1,<0.29.0",
+  "pytest>=8.3.5,<9.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
