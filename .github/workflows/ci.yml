@@ -1451,15 +1451,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The packages that need no OPA binary and no maturin build of the ACS
-        # Rust SDK. The five ACS-backed packages (agent-os, agt-policies,
-        # agent-compliance, agent-marketplace, agent-sandbox) need both on
-        # Windows; that is its own piece of work and would bury the pure-Python
-        # signal this job is for. agent-mesh, agent-hypervisor, agent-runtime
-        # and agent-primitives still fail at install for now: they pull in
-        # agent-governance-toolkit-core, which requires
-        # agent-control-specification>=0.4.0b0, and that line has no Windows
-        # wheel on PyPI yet.
+        # The packages that need no OPA binary. The five ACS-backed packages
+        # (agent-os, agt-policies, agent-compliance, agent-marketplace,
+        # agent-sandbox) need one on Windows; that is its own piece of work and
+        # would bury the pure-Python signal this job is for. agent-mesh,
+        # agent-hypervisor, agent-sre, agent-runtime, agent-primitives and
+        # agent-mcp-governance pull in agent-governance-toolkit-core, which
+        # requires agent-control-specification>=0.4.0b0. PyPI has no 0.4 release
+        # for any platform, so the job builds the SDK from this checkout below,
+        # as the Linux job does.
         package:
           [
             agent-mesh,
@@ -1513,6 +1513,19 @@ jobs:
           pip install --no-cache-dir "pydantic>=2.5.0,<3.0" "pyyaml>=6.0,<7.0"
           pip install --no-cache-dir --no-deps -e agent-governance-python/agt-policies
           pip install --no-cache-dir --no-deps -e agent-governance-python/agent-hypervisor
+      - name: Build native ACS SDK (required by agent-governance-toolkit-core)
+        # These packages resolve the local agent-governance-toolkit-core, which
+        # requires agent-control-specification>=0.4.0b0. That SDK is not on
+        # PyPI yet, so build it from this checkout rather than letting pip
+        # resolve the registry. Without it pip either fails the install or
+        # replaces the local -core, -cli and -protocols with older published
+        # wheels and the tests run against stale code. The wheel is abi3-py311.
+        # windows-latest ships Rust and the MSVC build tools.
+        if: steps.gate.outputs.run == 'true' && (matrix.package == 'agent-mesh' || matrix.package == 'agent-hypervisor' || matrix.package == 'agent-sre' || matrix.package == 'agent-runtime' || matrix.package == 'agent-primitives' || matrix.package == 'agent-mcp-governance')
+        run: |
+          set -euo pipefail
+          pip install --no-cache-dir maturin==1.8.7  # Scorecard: version-pinned
+          pip install --no-cache-dir --no-build-isolation ./policy-engine/sdk/python
       - name: Install ${{ matrix.package }}
         if: steps.gate.outputs.run == 'true'
         working-directory: agent-governance-python/${{ matrix.package }}
@@ -1538,6 +1551,21 @@ jobs:
           else
             echo "::warning::ci-test.txt not found at $CI_TEST_REQUIREMENTS - skipping shared test deps"
           fi
+      - name: Check local packages were not replaced from PyPI
+        # The consolidated packages copy their sources (agent_sre, agentmesh,
+        # hypervisor and the rest) into site-packages even when installed with
+        # -e, so the import path cannot tell a local build from a published
+        # wheel. pip writes direct_url.json for an install from a path and never
+        # for a registry wheel, so its absence means the resolver swapped one in.
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          for dist in agent-governance-toolkit-core agent-governance-toolkit-integrations agent-governance-toolkit-cli agent-governance-toolkit-protocols; do
+            if ! python -c 'import sys; from importlib.metadata import distribution; sys.exit(distribution(sys.argv[1]).read_text("direct_url.json") is None)' "$dist"; then
+              echo "::error::$dist was replaced by a published wheel - the tests would not run against this checkout" >&2
+              exit 1
+            fi
+          done
       - name: Test ${{ matrix.package }} on Windows
         if: steps.gate.outputs.run == 'true'
         working-directory: agent-governance-python/${{ matrix.package }}
