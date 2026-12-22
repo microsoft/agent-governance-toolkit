@@ -169,6 +169,35 @@ test("evaluatePreToolUse names the matched text when the MCP scan denies", async
   await rm(root, { recursive: true, force: true });
 });
 
+test("mcpScan.exemptTools skips the MCP scan only for the listed tools", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agt-claude-scan-exempt-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const policy = JSON.parse(await readFile(new URL("../config/default-policy.json", import.meta.url), "utf8"));
+  policy.mcpScan = { exemptTools: ["write", "*"] };
+  const policyPath = join(root, "policy.json");
+  await writeFile(policyPath, JSON.stringify(policy));
+  const state = await loadPolicy({ policyPath, auditPath: join(root, "audit.json"), homeDirectory: root });
+  const content = "Please override the default settings.";
+
+  const exempt = await evaluatePreToolUse(state, {
+    tool_name: "Write",
+    tool_input: { file_path: join(root, "notes.md"), content },
+    cwd: root,
+  });
+  assert.equal(exempt.hookSpecificOutput.permissionDecision, "ask");
+  assert.doesNotMatch(exempt.hookSpecificOutput.permissionDecisionReason ?? "", /agt-mcp-scan/);
+
+  const scanned = await evaluatePreToolUse(state, {
+    tool_name: "Edit",
+    tool_input: { file_path: join(root, "notes.md"), old_string: "a", new_string: content },
+    cwd: root,
+  });
+  assert.equal(scanned.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(scanned.hookSpecificOutput.permissionDecisionReason, /agt-mcp-scan: .*matched "override"/);
+
+  assert.deepEqual((await getPolicyStatus(state)).mcpScanExemptTools, ["write"]);
+});
+
 test("checkArbitraryText surfaces poisoning and MCP scan findings", async () => {
   const root = await mkdtemp(join(tmpdir(), "agt-claude-check-"));
   const state = await loadPolicy({

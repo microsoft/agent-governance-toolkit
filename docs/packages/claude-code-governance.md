@@ -79,6 +79,14 @@ Audit log path:
 
 Override with `AGT_CLAUDE_AUDIT_PATH`.
 
+## MCP scan exemptions
+
+`mcpScan.exemptTools` in the policy file lists tools whose calls skip the
+`agt-mcp-scan` check. The rest of the policy still applies, and the default
+empty list scans every call. See the
+[package README](../../agent-governance-claude-code/README.md#mcp-scan-exemptions)
+for matching rules.
+
 ## Relationship to the example
 
 For a scenario-driven walkthrough with a sample policy override and expected outcomes, see:
