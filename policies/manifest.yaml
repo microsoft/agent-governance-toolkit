@@ -1,0 +1,4 @@
+agent_control_specification_version: "0.4.0-alpha.1"
+metadata:
+  name: enterprise-ai-governance
+  description: ACS manifest metadata; executable AGT policies are in enterprise-governance.yaml.
