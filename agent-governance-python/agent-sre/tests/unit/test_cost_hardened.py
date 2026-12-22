@@ -300,14 +300,17 @@ class TestOrgResetAfterKill:
             auto_throttle=True,
             kill_switch_threshold=0.95,
         )
+        guard.get_budget("bot-2")  # must exist before the org switch fires
         guard.record_cost("bot-1", "t1", 96.0)  # 96% org -> kill
-        guard.get_budget("bot-2")  # existing agent, also killed by the org switch
+        assert guard.get_budget("bot-1").killed is True
+        assert guard.get_budget("bot-2").killed is True
         assert guard.check_task("bot-1", estimated_cost=0.01)[0] is False
 
         guard.reset_monthly()
 
         assert guard.org_spent_month == 0.0
         assert guard.org_remaining_month == 100.0
+        assert guard.get_budget("bot-1").killed is False
         assert guard.get_budget("bot-2").killed is False
         assert guard.check_task("bot-2", estimated_cost=1.0) == (True, "ok")
         assert guard.check_task("bot-new", estimated_cost=1.0) == (True, "ok")
