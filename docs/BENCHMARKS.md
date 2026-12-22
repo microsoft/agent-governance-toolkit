@@ -157,12 +157,6 @@ cd agent-governance-python/agent-os
 pip install -e ".[dev]"
 python benchmarks/run_all.py
 
-# SRE benchmarks
-cd ../agent-sre
-pip install -e ".[dev]"
-python agent-governance-python/benchmarks/bench_chaos.py
-python agent-governance-python/benchmarks/bench_slo.py
-
 # Custom concurrency levels (default: 50 agents × 200 ops)
 python -c "
 from benchmarks.bench_kernel import bench_concurrent_kernel
@@ -170,6 +164,12 @@ import json
 result = bench_concurrent_kernel(concurrency=1000, per_task=100)
 print(json.dumps(result, indent=2))
 "
+
+# SRE benchmarks
+cd ../agent-sre
+pip install -e ".[dev]"
+python benchmarks/bench_chaos.py
+python benchmarks/bench_slo.py
 ```
 
 ### CI Integration
