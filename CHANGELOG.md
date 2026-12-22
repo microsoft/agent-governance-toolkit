@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **agent-governance-dotnet: YamlDotNet is raised from 18.1.0 to 18.1.2 for GHSA-r5w3-c3gf-w53h (CVE-2026-142212).** In YamlDotNet before 18.1.2, `YamlStream.Load` overflows the stack on a document whose mapping key is a sequence that aliases itself, and the process ends. The SDK does not call that API: `Policy.FromYaml` reads policies through `IDeserializer`, which does not use the affected node classes, so policy loading was not exposed. The bump takes the affected version out of the dependencies of `Microsoft.AgentGovernance`, which covers hosts that call `YamlStream` themselves, and clears the NuGet audit error (NU1903) that failed the .NET build.
+
 ### Changed
 - **policy-engine: `AgentControl::new(runtime)` is removed and `with_telemetry` returns `Result` (#3941).** A Rust `AgentControl` is built from a manifest only, so every control keeps the limits and dispatchers it was built with: transforms are revalidated against the configured limits, an installed telemetry sink receives events, and the `system_prompt_file` check cannot be bypassed. `with_perf_telemetry_level` is added. The Rust SDK and integration crates move to 0.4.0-beta.1. See BREAKING_CHANGES.md for the rewrites.
 - **Removed the "Public Preview" label from documentation, package metadata, docstrings and comments.** The label names a product release stage that does not apply to an MIT open-source project; semver and BREAKING_CHANGES.md say how API changes are handled. The roadmap's current-release line now reads v5.0.0. A new gate, `scripts/ci/check_no_public_preview.sh`, fails if the phrase returns outside the dated release history (#4373).
