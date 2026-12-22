@@ -14,13 +14,20 @@
 //! let client = AgentMeshClient::new("my-agent")
 //!     .expect("failed to create client");
 //!
-//! let result = client.execute_with_governance("data.read", None);
+//! // Fail closed: an action is refused if its audit record cannot be written.
+//! let result = client.try_execute_with_governance("data.read", None)
+//!     .expect("governed action with an audit record");
 //! assert!(result.allowed);
 //! ```
+//!
+//! [`AgentMeshClient::execute_with_governance`] is infallible and can proceed
+//! with no audit record when a store is unavailable; prefer the `try_` form
+//! whenever the audit trail is required.
 
 #![cfg_attr(test, allow(deprecated))]
 
 pub mod audit;
+mod audit_store;
 pub mod context;
 pub mod context_audit;
 pub mod control_support;
@@ -66,7 +73,7 @@ pub mod types;
 pub use agent_control_specification::{AgentControl, Manifest};
 
 pub use agentmesh_mcp::mcp::*;
-pub use audit::AuditLogger;
+pub use audit::{AuditLogger, PersistenceError};
 pub use control_support::{
     CircuitBreaker, CircuitState, ErrorBudget, HealthStatus, IncidentRecord, KillSwitch,
     KillSwitchDecision, KillSwitchEvent, KillSwitchReason, KillSwitchRegistry, KillSwitchScope,
@@ -199,8 +206,77 @@ impl AgentMeshClient {
         })
     }
 
+    /// Run an action through the full governance pipeline, failing closed if
+    /// a durable audit store is configured but the entry cannot be written.
+    ///
+    /// Unlike [`execute_with_governance`](Self::execute_with_governance), this
+    /// returns an error instead of proceeding with an unrecorded action when
+    /// the store is unavailable, damaged, conflicted, or the lock times out.
+    /// Memory-only loggers behave as in the infallible path.
+    ///
+    /// Storage readiness is checked before policy evaluation, so a refusal
+    /// detected there (closed, damaged, conflicted, a pending backlog that
+    /// cannot be drained, or lock unavailable) does not spend policy quota and
+    /// emits no telemetry.
+    ///
+    /// That check is not a write guarantee. A read-only store or a full disk
+    /// with no pending entries can pass it; policy evaluation then runs and may
+    /// consume rate-limit quota, and the subsequent append fails. Lock
+    /// contention can end the same way: the check succeeds, but the append
+    /// cannot complete. In those cases the call returns a storage error and no
+    /// successful audit telemetry is emitted, but policy quota may already have
+    /// been consumed.
+    pub fn try_execute_with_governance(
+        &self,
+        action: &str,
+        context: Option<&HashMap<String, policy_data::Value>>,
+    ) -> Result<GovernanceResult, PersistenceError> {
+        self.audit.ensure_store_available()?;
+        #[cfg(feature = "telemetry")]
+        let policy_start = std::time::Instant::now();
+        let decision = self.policy.evaluate(action, context);
+        #[cfg(feature = "telemetry")]
+        let policy_elapsed = policy_start.elapsed();
+        let audit_entry = self
+            .audit
+            .try_log(&self.identity.did, action, decision.label())?;
+        #[cfg(feature = "telemetry")]
+        {
+            let event = telemetry::PolicyTelemetryEvent::new(
+                &self.identity.did,
+                action,
+                &decision,
+                policy_elapsed,
+            );
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.telemetry_sink.record_policy_evaluation(&event);
+            }));
+        }
+        let trust_score = self.trust.get_trust_score(&self.identity.did);
+
+        match &decision {
+            PolicyDecision::Allow => self.trust.record_success(&self.identity.did),
+            PolicyDecision::Deny(_) => self.trust.record_failure(&self.identity.did),
+            _ => {}
+        }
+
+        Ok(GovernanceResult {
+            allowed: decision.is_allowed(),
+            decision,
+            trust_score,
+            audit_entry,
+        })
+    }
+
     /// Run an action through the full governance pipeline:
     /// policy → audit → trust update.
+    ///
+    /// **This method can proceed with no audit record.** `log()` is
+    /// infallible: if a durable store is configured but unavailable (lock
+    /// timeout, read-only store, damaged bytes), the entry is held in memory
+    /// as `Pending` and the action still returns here with `allowed` set. Use
+    /// [`try_execute_with_governance`](Self::try_execute_with_governance) when
+    /// an action must not proceed without an audit record.
     pub fn execute_with_governance(
         &self,
         action: &str,
