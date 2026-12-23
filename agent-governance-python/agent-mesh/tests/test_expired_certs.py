@@ -8,12 +8,13 @@ correctly rejected, including edge cases around clock skew and boundary times.
 
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 
 from agentmesh.identity.agent_id import AgentIdentity
 from agentmesh.identity.credentials import Credential, CredentialManager
-from agentmesh.identity.delegation import ScopeChain, DelegationLink
+from agentmesh.identity.delegation import ScopeChain, DelegationLink, UserContext
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +193,121 @@ class TestScopeChainWithExpiredLinks:
         )
         expired_links = [lnk for lnk in chain.links if not lnk.is_valid()]
         assert len(expired_links) >= 1
+
+
+# ---------------------------------------------------------------------------
+# Expiry instant tests (#4734)
+# ---------------------------------------------------------------------------
+
+_EXPIRY = datetime(2030, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _clock_at(now: datetime):
+    """Fix the clock that ``agentmesh.identity.delegation`` reads."""
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    return patch("agentmesh.identity.delegation.datetime", _FixedDatetime)
+
+
+class TestDelegationLinkExpiryInstant:
+    """DelegationLink.is_valid treats expires_at as the first invalid instant."""
+
+    @pytest.mark.parametrize(
+        "before",
+        [timedelta(seconds=1), timedelta(microseconds=1)],
+        ids=["one-second-before", "one-microsecond-before"],
+    )
+    def test_link_valid_before_expiry(self, before):
+        _, link = _chain_with_expiring_link(expires_at=_EXPIRY)
+        with _clock_at(_EXPIRY - before):
+            assert link.is_valid()
+
+    def test_link_invalid_at_expiry_instant(self):
+        _, link = _chain_with_expiring_link(expires_at=_EXPIRY)
+        with _clock_at(_EXPIRY):
+            assert not link.is_valid()
+
+    @pytest.mark.parametrize(
+        "after",
+        [timedelta(microseconds=1), timedelta(seconds=1)],
+        ids=["one-microsecond-after", "one-second-after"],
+    )
+    def test_link_invalid_after_expiry(self, after):
+        _, link = _chain_with_expiring_link(expires_at=_EXPIRY)
+        with _clock_at(_EXPIRY + after):
+            assert not link.is_valid()
+
+    def test_link_without_expiry_stays_valid(self):
+        _, link = _chain_with_expiring_link(expires_at=None)
+        with _clock_at(_EXPIRY):
+            assert link.is_valid()
+
+    def test_chain_link_scan_flags_link_at_expiry_instant(self):
+        """ScopeChain.verify() does not check expiry, so callers scan the
+        links with is_valid(). That scan must flag a link at its expiry
+        instant and must not flag it just before."""
+        chain, link = _chain_with_expiring_link(expires_at=_EXPIRY)
+
+        with _clock_at(_EXPIRY - timedelta(microseconds=1)):
+            assert [lnk for lnk in chain.links if not lnk.is_valid()] == []
+
+        with _clock_at(_EXPIRY):
+            assert chain.verify() == (True, None)
+            assert [lnk for lnk in chain.links if not lnk.is_valid()] == [link]
+
+
+class TestUserContextExpiryInstant:
+    """UserContext.is_valid treats expires_at as the first invalid instant."""
+
+    @staticmethod
+    def _context(expires_at: datetime | None) -> UserContext:
+        return UserContext(user_id="user-1", expires_at=expires_at)
+
+    @pytest.mark.parametrize(
+        "before",
+        [timedelta(seconds=1), timedelta(microseconds=1)],
+        ids=["one-second-before", "one-microsecond-before"],
+    )
+    def test_context_valid_before_expiry(self, before):
+        ctx = self._context(_EXPIRY)
+        with _clock_at(_EXPIRY - before):
+            assert ctx.is_valid()
+
+    def test_context_invalid_at_expiry_instant(self):
+        ctx = self._context(_EXPIRY)
+        with _clock_at(_EXPIRY):
+            assert not ctx.is_valid()
+
+    @pytest.mark.parametrize(
+        "after",
+        [timedelta(microseconds=1), timedelta(seconds=1)],
+        ids=["one-microsecond-after", "one-second-after"],
+    )
+    def test_context_invalid_after_expiry(self, after):
+        ctx = self._context(_EXPIRY)
+        with _clock_at(_EXPIRY + after):
+            assert not ctx.is_valid()
+
+    def test_context_without_expiry_stays_valid(self):
+        ctx = self._context(None)
+        with _clock_at(_EXPIRY):
+            assert ctx.is_valid()
+
+    def test_created_context_expires_at_end_of_ttl(self):
+        """UserContext.create(ttl_seconds=N) is valid for N seconds, not N
+        seconds plus the expiry instant."""
+        with _clock_at(_EXPIRY - timedelta(seconds=60)):
+            ctx = UserContext.create(user_id="user-1", ttl_seconds=60)
+        assert ctx.expires_at == _EXPIRY
+
+        with _clock_at(_EXPIRY - timedelta(microseconds=1)):
+            assert ctx.is_valid()
+        with _clock_at(_EXPIRY):
+            assert not ctx.is_valid()
 
 
 # ---------------------------------------------------------------------------
