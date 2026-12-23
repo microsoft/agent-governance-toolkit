@@ -50,7 +50,7 @@ jobs:
           agent-type: contributor-guide
           github-token: ${{ secrets.GITHUB_TOKEN }}
           model: gpt-4o
-          fallback-model: gpt-4o-mini
+          fallback-model: gpt-4o
           max-tokens: "800"
           context-mode: issue
           output-mode: issue-comment
@@ -100,7 +100,7 @@ jobs:
           agent-type: contributor-guide
           github-token: ${{ secrets.GITHUB_TOKEN }}
           model: gpt-4o
-          fallback-model: gpt-4o-mini
+          fallback-model: gpt-4o
           max-tokens: "800"
           context-mode: pr-diff
           output-mode: pr-comment

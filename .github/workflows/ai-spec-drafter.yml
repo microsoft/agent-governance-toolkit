@@ -35,7 +35,7 @@ jobs:
           agent-type: spec-drafter
           github-token: ${{ secrets.GITHUB_TOKEN }}
           model: gpt-4o
-          fallback-model: gpt-4o-mini
+          fallback-model: gpt-4o
           max-tokens: "4000"
           context-mode: issue
           output-mode: none
