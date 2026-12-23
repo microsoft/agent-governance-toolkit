@@ -38,6 +38,7 @@ References:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
@@ -53,9 +54,17 @@ from .policy import Policy
 logger = logging.getLogger(__name__)
 
 
+def _sha256_hex(data: bytes) -> str:
+    """Return the lowercase hex SHA-256 digest of ``data``."""
+    return hashlib.sha256(data).hexdigest()
+
+
 @dataclass
 class EvidenceSource:
-    """Metadata about a collected evidence source."""
+    """Metadata about a collected evidence source.
+
+    ``sha256`` is the digest of the exact file bytes that were parsed.
+    """
 
     source_type: str
     path: str
@@ -71,6 +80,7 @@ class EvidenceSource:
             "path": self.path,
             "collected_at": self.collected_at,
             "record_count": self.record_count,
+            "sha256": self.sha256,
         }
 
 
@@ -259,14 +269,15 @@ class EvidencePipeline:
         policies: list[Policy] = []
         for path in sorted(self._policies_dir.glob("**/*.yaml")):
             try:
-                raw_text = path.read_text(encoding="utf-8")
-                policy = Policy.from_yaml(raw_text)
+                raw = path.read_bytes()
+                policy = Policy.from_yaml(raw.decode("utf-8"))
                 policies.append(policy)
                 sources.append(
                     EvidenceSource(
                         source_type="policy",
                         path=str(path),
                         record_count=len(policy.rules),
+                        sha256=_sha256_hex(raw),
                     )
                 )
             except Exception as exc:
@@ -282,18 +293,17 @@ class EvidencePipeline:
         if not self._audit_log_path or not self._audit_log_path.exists():
             return []
 
-        entries: list[AuditEntry] = []
         try:
-            count = 0
-            for line in self._audit_log_path.read_text(encoding="utf-8").splitlines():
+            raw = self._audit_log_path.read_bytes()
+            # Decode the whole file before parsing so a decode error discards the source.
+            text = raw.decode("utf-8")
+            loaded: list[AuditEntry] = []
+            for line in text.splitlines():
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    data = json.loads(line)
-                    entry = AuditEntry(**data)
-                    entries.append(entry)
-                    count += 1
+                    loaded.append(AuditEntry(**json.loads(line)))
                 except Exception:
                     continue
 
@@ -301,12 +311,14 @@ class EvidencePipeline:
                 EvidenceSource(
                     source_type="audit_log",
                     path=str(self._audit_log_path),
-                    record_count=count,
+                    record_count=len(loaded),
+                    sha256=_sha256_hex(raw),
                 )
             )
+            return loaded
         except Exception as exc:
             logger.warning("Failed to read audit log: %s", exc)
-        return entries
+            return []
 
     def _collect_compliance_reports(
         self,
@@ -320,7 +332,8 @@ class EvidencePipeline:
         reports: list[ComplianceReport] = []
         for path in sorted(self._compliance_reports_dir.glob("*.json")):
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                raw = path.read_bytes()
+                data = json.loads(raw.decode("utf-8"))
                 report = ComplianceReport(**data)
                 reports.append(report)
                 sources.append(
@@ -328,6 +341,7 @@ class EvidencePipeline:
                         source_type="compliance_report",
                         path=str(path),
                         record_count=1,
+                        sha256=_sha256_hex(raw),
                     )
                 )
             except Exception as exc:
@@ -344,12 +358,14 @@ class EvidencePipeline:
             return {}
 
         try:
-            data = json.loads(self._slo_data_path.read_text(encoding="utf-8"))
+            raw = self._slo_data_path.read_bytes()
+            data = json.loads(raw.decode("utf-8"))
             sources.append(
                 EvidenceSource(
                     source_type="slo_metrics",
                     path=str(self._slo_data_path),
                     record_count=len(data),
+                    sha256=_sha256_hex(raw),
                 )
             )
             return data
