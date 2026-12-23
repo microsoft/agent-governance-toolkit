@@ -154,17 +154,20 @@ class AccuracyDeclaration(BaseModel):
                         f"{threshold.minimum_value:.4f} — COMPLIANT"
                     )
                     if is_inverse:
-                        below_recommended = actual_value <= threshold.recommended_value
+                        misses_recommended = actual_value > threshold.recommended_value
+                        relation = "above"
                     else:
-                        below_recommended = actual_value < threshold.recommended_value
+                        misses_recommended = actual_value < threshold.recommended_value
+                        relation = "below"
 
-                    if below_recommended and not is_inverse:
+                    if misses_recommended:
                         logger.warning(
-                            "%s meets minimum but below recommended %.4f",
+                            "%s meets minimum but %s recommended %.4f",
                             metric_name,
+                            relation,
                             threshold.recommended_value,
                         )
-                        msg += f" (below recommended {threshold.recommended_value:.4f})"
+                        msg += f" ({relation} recommended {threshold.recommended_value:.4f})"
                     return True, msg
 
                 msg = (

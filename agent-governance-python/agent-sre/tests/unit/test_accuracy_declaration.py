@@ -85,6 +85,51 @@ class TestAccuracyDeclaration:
         passed, msg = decl.validate_against_sli("hallucination_rate", 0.08)
         assert passed is False
 
+    def test_validate_inverse_metric_warns_above_recommended(self, caplog):
+        """Inverse metrics (rate, delta) warn when compliant but worse than recommended."""
+        decl = AccuracyDeclaration.for_high_risk("Agent")
+
+        with caplog.at_level("WARNING", logger="agent_sre.accuracy_declaration"):
+            # hallucination_rate: minimum <= 0.05, recommended <= 0.02
+            passed, msg = decl.validate_against_sli("hallucination_rate", 0.03)
+            assert passed is True
+            assert "above recommended 0.0200" in msg
+            assert "hallucination_rate meets minimum but above recommended 0.0200" in caplog.text
+
+            caplog.clear()
+            # calibration_delta: minimum <= 0.10, recommended <= 0.05
+            passed, msg = decl.validate_against_sli("calibration_delta", 0.07)
+            assert passed is True
+            assert "above recommended 0.0500" in msg
+            assert "calibration_delta meets minimum but above recommended 0.0500" in caplog.text
+
+    def test_validate_inverse_metric_no_warning_at_or_below_recommended(self, caplog):
+        """Inverse metrics at or below recommended_value emit no warning."""
+        decl = AccuracyDeclaration.for_high_risk("Agent")
+
+        with caplog.at_level("WARNING", logger="agent_sre.accuracy_declaration"):
+            for value in (0.01, 0.02):
+                passed, msg = decl.validate_against_sli("hallucination_rate", value)
+                assert passed is True
+                assert "recommended" not in msg
+            assert caplog.text == ""
+
+    def test_validate_direct_metric_recommended_boundary(self, caplog):
+        """Non-inverse metrics warn below recommended and stay quiet at or above it."""
+        decl = AccuracyDeclaration.for_high_risk("Agent")
+
+        with caplog.at_level("WARNING", logger="agent_sre.accuracy_declaration"):
+            passed, msg = decl.validate_against_sli("tool_call_accuracy", 0.97)
+            assert passed is True
+            assert "below recommended 0.9900" in msg
+            assert "tool_call_accuracy meets minimum but below recommended 0.9900" in caplog.text
+
+            caplog.clear()
+            passed, msg = decl.validate_against_sli("tool_call_accuracy", 0.99)
+            assert passed is True
+            assert "recommended" not in msg
+            assert caplog.text == ""
+
     def test_validate_unknown_metric_unconstrained(self):
         decl = AccuracyDeclaration.for_high_risk("Agent")
         passed, msg = decl.validate_against_sli("custom_metric", 0.5)
