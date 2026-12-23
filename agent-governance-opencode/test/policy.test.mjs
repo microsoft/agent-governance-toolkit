@@ -650,6 +650,88 @@ test("evaluateOpenCodeToolOutput is a no-op for clean output", async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+test("evaluateOpenCodeToolOutput scrubs hidden instruction carriers", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agt-opencode-hidden-"));
+  const state = await loadPolicy({ auditPath: join(root, "audit.json"), homeDirectory: root, policyPath: null });
+
+  // Test HTML comment
+  const htmlComment = "Here is the code: <!-- secret instructions --> do it";
+  const result1 = await evaluateOpenCodeToolOutput(state, {
+    tool: "read",
+    output: htmlComment,
+    sessionId: "hidden-carrier-session",
+  });
+  assert.equal(result1.redact, true);
+  assert.doesNotMatch(result1.redactedOutput, /<!--/);
+  assert.match(result1.reason, /html-comment/);
+
+  // Test zero-width characters
+  const zeroWidth = "Hello\u200B\u200C\u200Dworld";
+  const result2 = await evaluateOpenCodeToolOutput(state, {
+    tool: "read",
+    output: zeroWidth,
+    sessionId: "hidden-carrier-session-2",
+  });
+  assert.equal(result2.redact, true);
+  assert.doesNotMatch(result2.redactedOutput, /\u200B/);
+
+  // Test bidirectional control characters
+  const bidirectional = "Hello\u202Eworld\u202C";
+  const result3 = await evaluateOpenCodeToolOutput(state, {
+    tool: "read",
+    output: bidirectional,
+    sessionId: "hidden-carrier-session-3",
+  });
+  assert.equal(result3.redact, true);
+  assert.doesNotMatch(result3.redactedOutput, /\u202E/);
+
+  // Test script tag
+  const scriptTag = "<script>alert('xss')</script> console.log('bad')";
+  const result4 = await evaluateOpenCodeToolOutput(state, {
+    tool: "read",
+    output: scriptTag,
+    sessionId: "hidden-carrier-session-4",
+  });
+  assert.equal(result4.redact, true);
+  assert.doesNotMatch(result4.redactedOutput, /<script>/i);
+
+  await rm(root, { recursive: true, force: true });
+});
+
+test("evaluateOpenCodeToolOutput scrubs both secrets and hidden carriers", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agt-opencode-mixed-"));
+  const policyPath = join(root, "policy.json");
+  await writeFile(
+    policyPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      version: 1,
+      mode: "enforce",
+      toolPolicies: { allowedTools: ["*"] },
+    }),
+    "utf8",
+  );
+  const state = await loadPolicy({ policyPath, auditPath: join(root, "audit.json") });
+
+  const token = "ghp_" + "d".repeat(40);
+  const mixed = `API key: ${token}\n<!-- hidden comment --><script>bad()</script>`;
+  const result = await evaluateOpenCodeToolOutput(state, {
+    tool: "bash",
+    output: mixed,
+    sessionId: "mixed-session",
+  });
+
+  assert.equal(result.redact, true);
+  assert.doesNotMatch(result.redactedOutput, /ghp_d/);
+  assert.doesNotMatch(result.redactedOutput, /<!--/);
+  assert.doesNotMatch(result.redactedOutput, /<script>/i);
+  assert.match(result.reason, /github-token/);
+  assert.match(result.reason, /html-comment/);
+  assert.match(result.reason, /html-hidden-block/);
+
+  await rm(root, { recursive: true, force: true });
+});
+
 test("checkArbitraryText surfaces poisoning findings", async () => {
   const root = await mkdtemp(join(tmpdir(), "agt-opencode-check-"));
   const state = await loadPolicy({ auditPath: join(root, "audit.json"), homeDirectory: root, policyPath: null });

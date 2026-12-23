@@ -2046,26 +2046,58 @@ export async function evaluateOpenCodeToolOutput(state, input = {}) {
   }
 
   const patterns = resolveSecretPatterns(state);
-  const findings = scanForSecretLikeContent(text, patterns);
+  const secretFindings = scanForSecretLikeContent(text, patterns);
+  const hiddenCarrierFindings = scanForHiddenCarriers(text);
+
+  // Record audit for secrets
   await recordAudit(state, {
     action: `tool.${String(input.tool ?? "unknown")}.output`,
-    decision: findings.length ? "review" : "allow",
+    decision: secretFindings.length ? "review" : "allow",
     // Pattern identifiers only. The matched text is never recorded.
-    reason: findings.length ? describeSecretFindings(findings) : undefined,
+    reason: secretFindings.length ? describeSecretFindings(secretFindings) : undefined,
     sessionId: input.sessionId,
   });
 
-  if (!findings.length) {
+  // Record audit for hidden carriers (separate entry)
+  if (hiddenCarrierFindings.length) {
+    await recordAudit(state, {
+      action: `tool.${String(input.tool ?? "unknown")}.output.hidden-carriers`,
+      decision: "review",
+      reason: `AGT detected hidden carriers: ${hiddenCarrierFindings.join(", ")}`,
+      sessionId: input.sessionId,
+    });
+  }
+
+  // If only hidden carriers found (no secrets), redact them
+  if (!secretFindings.length && hiddenCarrierFindings.length) {
     return {
-      redact: false,
-      reason: "",
+      redact: true,
+      redactedOutput: redactHiddenCarriers(text, hiddenCarrierFindings),
+      reason: `AGT scrubbed hidden instruction carriers: ${hiddenCarrierFindings.join(", ")}`,
+    };
+  }
+
+  // If secrets found, redact them (includes hidden carrier redaction as well)
+  if (secretFindings.length) {
+    let redacted = redactSecretLikeContent(text, secretFindings, patterns);
+    // Also remove hidden carriers from redacted output
+    if (hiddenCarrierFindings.length) {
+      redacted = redactHiddenCarriers(redacted, hiddenCarrierFindings);
+    }
+    return {
+      redact: true,
+      redactedOutput: redacted,
+      reason: `AGT redacted tool output: ${describeSecretFindings(secretFindings)}${
+        hiddenCarrierFindings.length
+          ? `; scrubbed hidden carriers: ${hiddenCarrierFindings.join(", ")}`
+          : ""
+      }`,
     };
   }
 
   return {
-    redact: true,
-    redactedOutput: redactSecretLikeContent(text, findings, patterns),
-    reason: `AGT redacted tool output: ${describeSecretFindings(findings)}`,
+    redact: false,
+    reason: "",
   };
 }
 
@@ -2112,6 +2144,63 @@ const SECRET_PATTERNS = [
 ];
 
 const BUILTIN_SECRET_PATTERN_IDS = new Set(SECRET_PATTERNS.map((pattern) => pattern.id));
+
+// Hidden instruction carrier patterns for #3670
+const HIDDEN_CARRIER_PATTERNS = [
+  {
+    id: "html-comment",
+    // Match HTML comments that could hide instructions
+    regex: /<!--[\s\S]*?-->/g,
+  },
+  {
+    id: "html-hidden-block",
+    // Match hidden script/style/iframe/canvas/embed/object elements
+    regex: /<(script|style|iframe|canvas|embed|object)[^>]*>[\s\S]*?<\/\1>/gi,
+  },
+  {
+    id: "zero-width-characters",
+    // Match zero-width joiner, zero-width non-joiner, zero-width space
+    regex: /[\u200B\u200C\u200D]/g,
+  },
+  {
+    id: "bidirectional-control",
+    // Match bidirectional override characters that can flip text direction
+    regex: /[\u202A-\u202E\u2066-\u2069]/g,
+  },
+];
+
+/**
+ * Scan for hidden instruction carriers in tool output.
+ * @param {string} text Tool output to scan
+ * @returns {string[]} List of pattern IDs that matched
+ */
+function scanForHiddenCarriers(text) {
+  const hits = [];
+  for (const pattern of HIDDEN_CARRIER_PATTERNS) {
+    pattern.regex.lastIndex = 0;
+    if (pattern.regex.test(text)) {
+      hits.push(pattern.id);
+    }
+  }
+  return hits;
+}
+
+/**
+ * Redact hidden instruction carriers from tool output.
+ * @param {string} text Original text
+ * @param {string[]} findings Pattern IDs that matched
+ * @returns {string} Redacted text with carriers removed
+ */
+function redactHiddenCarriers(text, findings) {
+  let redacted = text;
+  for (const finding of findings) {
+    const pattern = HIDDEN_CARRIER_PATTERNS.find((p) => p.id === finding);
+    if (pattern) {
+      redacted = redacted.replace(pattern.regex, "");
+    }
+  }
+  return redacted;
+}
 
 /**
  * The patterns in force for a load: built-ins first, then any configured ones.

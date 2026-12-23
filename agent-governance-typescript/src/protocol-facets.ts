@@ -233,8 +233,9 @@ function splitSqlStatements(sql: string): string[] {
 /**
  * For a CTE-prefixed query (`WITH ... AS (...) <verb> ...`), find the first
  * DML keyword that appears at top-level paren depth (i.e. not inside a CTE
- * body or subquery). Falls back to SELECT because every CTE must terminate
- * in one of SELECT/INSERT/UPDATE/DELETE/MERGE.
+ * body or subquery). If no such keyword exists (e.g. an unrecognized trailing
+ * verb like FROBNICATE), return UNKNOWN so the caller fails closed rather
+ * than defaulting to SELECT. Matches the Go port.
  */
 function detectCteInnerVerb(query: string): string {
   const candidates = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE']);
@@ -285,7 +286,7 @@ function detectCteInnerVerb(query: string): string {
       token = '';
     }
   }
-  return 'SELECT';
+  return 'UNKNOWN';
 }
 
 /**

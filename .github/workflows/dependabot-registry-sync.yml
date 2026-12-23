@@ -1,0 +1,40 @@
+# Auto-sync action pins from dependabot bumps back to the registry
+# Solves #3638: dependabot bumps generated workflow but can't edit actions.toml
+
+name: Dependabot Registry Sync
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/**/*.yml'
+      - '.github/workflows/*.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync-registry:
+    if: ${{ github.actor == 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Sync registry from dependabot bump
+        run: |
+          # Run in check mode first to see if sync is needed
+          python3 scripts/ci/generate_workflows.py --check || {
+            # If check fails, run sync and write
+            python3 scripts/ci/generate_workflows.py --sync-registry --write
+            # Commit the changes
+            git config --local user.email "wasim@wasimbuilds.com"
+            git config --local user.name "Wasim Khan (auto-sync)"
+            git add -A
+            git diff --staged --quiet || git commit -m "chore(ci): sync action pins from dependabot bump"
+            git push
+          }

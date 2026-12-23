@@ -75,7 +75,7 @@ jobs:
           agent-type: release-notes-generator
           github-token: ${{ secrets.GITHUB_TOKEN }}
           model: gpt-4o
-          fallback-model: gpt-4o-mini
+          fallback-model: gpt-4o
           max-tokens: "4000"
           context-mode: custom
           output-mode: none
