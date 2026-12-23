@@ -448,6 +448,26 @@ class CostGuard:
                     budget.throttled = False
                     budget.killed = False
 
+    def reset_monthly(self) -> None:
+        """Reset the organization's monthly spend (call at start of each month).
+
+        Clears the org-level kill switch. Agents that the org kill switch
+        stopped are released, but an agent whose own daily spend is still at
+        or above ``kill_switch_threshold`` stays killed until
+        :meth:`reset_daily`. Daily budgets are not reset here.
+        """
+        with self._lock:
+            self._org_spent_month = 0.0
+            self._org_killed = False
+            for budget in self._budgets.values():
+                daily_util = (
+                    budget.spent_today_usd / budget.daily_limit_usd
+                    if budget.daily_limit_usd > 0 else 0.0
+                )
+                budget.killed = (
+                    self.auto_throttle and daily_util >= self.kill_switch_threshold
+                )
+
     @property
     def org_spent_month(self) -> float:
         with self._lock:

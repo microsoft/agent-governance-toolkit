@@ -751,6 +751,7 @@ print(guard.summary())
 | `check_task(agent_id, estimated_cost)` | `tuple[bool, str]` | Check if task is allowed (`allowed`, `reason`) |
 | `record_cost(agent_id, task_id, cost_usd, breakdown)` | `list[CostAlert]` | Record cost and return triggered alerts |
 | `reset_daily(agent_id)` | `None` | Reset daily budgets (call at start of day) |
+| `reset_monthly()` | `None` | Reset org monthly spend and clear the org kill switch (call at start of month) |
 | `summary()` | `dict` | Cost summary across all agents |
 
 ---
