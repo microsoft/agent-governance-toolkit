@@ -14,7 +14,7 @@ This module provides the infrastructure to hibernate idle agents by serializing
 their complete state to disk and restoring them when needed.
 """
 
-from typing import Any, Dict, Optional, List
+from typing import Any, Callable, Dict, Optional, List
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta
 from enum import Enum
@@ -24,6 +24,8 @@ import hashlib
 import os
 import logging
 from pathlib import Path
+
+from .agent_kernel import ActionType, PermissionLevel
 
 
 class HibernationFormat(Enum):
@@ -105,6 +107,10 @@ class HibernationManager:
         
         # Track agent states
         self.agent_states: Dict[str, AgentState] = {}
+
+        # Agents with a wake in progress, so two concurrent wakes cannot
+        # both restore the same record.
+        self._waking: Dict[str, object] = {}
         
         self.logger.info(f"HibernationManager initialized with storage at {self.config.storage_path}")
     
@@ -132,7 +138,7 @@ class HibernationManager:
             "session_id": agent_context.session_id,
             "created_at": agent_context.created_at.isoformat(),
             "permissions": {
-                str(k): v.value for k, v in agent_context.permissions.items()
+                k.value: v.value for k, v in agent_context.permissions.items()
             },
             "metadata": agent_context.metadata,
             "caas_pointer": caas_pointer,
@@ -146,11 +152,24 @@ class HibernationManager:
         """
         Deserialize agent state from a dictionary.
         
+        Timestamps are converted back to ``datetime`` and ``permissions``
+        is rebuilt as ``{ActionType: PermissionLevel}``. Permission keys
+        are the enum values written by :meth:`serialize_agent_state`
+        (``"file_read"``); the ``"ActionType.FILE_READ"`` form written by
+        earlier releases is accepted too, so agents hibernated before the
+        change still wake with their permissions.
+
         Args:
             state: Dictionary containing serialized agent state
             
         Returns:
             Dictionary with deserialized state components
+
+        Raises:
+            ValueError: If a permission key or level is not a known
+                ``ActionType`` or ``PermissionLevel``. A corrupt or
+                tampered state file is rejected rather than woken with
+                a narrower set of permissions.
         """
         # Convert ISO format strings back to datetime
         if "created_at" in state:
@@ -158,8 +177,38 @@ class HibernationManager:
         if "hibernated_at" in state:
             state["hibernated_at"] = datetime.fromisoformat(state["hibernated_at"])
         
+        # Rebuild permissions as enums
+        if "permissions" in state:
+            state["permissions"] = {
+                self._parse_action_type(k): PermissionLevel(v)
+                for k, v in state["permissions"].items()
+            }
+
         return state
     
+    @staticmethod
+    def _parse_action_type(key: Any) -> ActionType:
+        """
+        Map a serialized permission key back to an ``ActionType``.
+
+        Accepts the enum value (``"file_read"``) and the legacy
+        ``"ActionType.FILE_READ"`` form.
+
+        Raises:
+            ValueError: If the key matches neither form.
+        """
+        if isinstance(key, ActionType):
+            return key
+        if isinstance(key, str):
+            try:
+                return ActionType(key)
+            except ValueError:
+                pass
+            prefix = f"{ActionType.__name__}."
+            if key.startswith(prefix) and key[len(prefix):] in ActionType.__members__:
+                return ActionType[key[len(prefix):]]
+        raise ValueError(f"Unknown permission action type in hibernated state: {key!r}")
+
     def hibernate_agent(
         self,
         agent_id: str,
@@ -232,16 +281,56 @@ class HibernationManager:
             self.agent_states[agent_id] = AgentState.ACTIVE
             raise
     
-    def wake_agent(self, agent_id: str) -> Dict[str, Any]:
+    def wake_agent(
+        self,
+        agent_id: str,
+        on_restored: Optional[Callable[[Dict[str, Any]], None]] = None
+    ) -> Dict[str, Any]:
         """
         Wake up a hibernated agent by restoring its state from disk.
         
+        The hibernation record is kept until the state has been read,
+        checked and handed to ``on_restored``. If any of that fails the
+        agent stays hibernated and the wake can be retried. One caller
+        wakes an agent at a time: a second wake raises while the first
+        is in progress.
+
         Args:
             agent_id: Unique identifier for the agent to wake
+            on_restored: Optional callable that receives the restored
+                state before the record is removed, for example to
+                install the session. If it raises, the agent stays
+                hibernated and the exception propagates.
             
         Returns:
             Dictionary containing the restored agent state
+
+        Raises:
+            ValueError: If the agent is not hibernated, is already being
+                woken, or the state file names a different agent or
+                session than the hibernation record.
         """
+        # dict.setdefault is atomic, so only one caller gets its own
+        # claim back.
+        claim = object()
+        claimed = False
+        try:
+            claimed = self._waking.setdefault(agent_id, claim) is claim
+            if not claimed:
+                raise ValueError(f"Agent {agent_id} is already being woken")
+            return self._wake_claimed_agent(agent_id, on_restored)
+        finally:
+            # Release this caller's claim only. The identity test covers an
+            # interrupt that lands before the flag is set.
+            if claimed or self._waking.get(agent_id) is claim:
+                del self._waking[agent_id]
+
+    def _wake_claimed_agent(
+        self,
+        agent_id: str,
+        on_restored: Optional[Callable[[Dict[str, Any]], None]]
+    ) -> Dict[str, Any]:
+        """Restore an agent whose wake the caller has claimed."""
         if agent_id not in self.hibernated_agents:
             raise ValueError(f"Agent {agent_id} is not hibernated")
         
@@ -279,12 +368,30 @@ class HibernationManager:
             # Deserialize state
             restored_state = self.deserialize_agent_state(state)
             
+            # The file must describe the session this record was written
+            # for. Otherwise a wake could put a session back under another
+            # agent's session_id.
+            if (
+                restored_state.get("agent_id") != agent_id
+                or restored_state.get("session_id") != metadata.session_id
+            ):
+                raise ValueError(
+                    f"State file {metadata.state_file_path} does not belong to "
+                    f"agent {agent_id} session {metadata.session_id}"
+                )
+
+            # Runs before the record is removed below, so a failure here
+            # leaves the agent hibernated.
+            if on_restored is not None:
+                on_restored(restored_state)
+
             # Update tracking
             self.agent_activity[agent_id] = datetime.now()
             self.agent_states[agent_id] = AgentState.ACTIVE
             
-            # Remove from hibernated agents
-            del self.hibernated_agents[agent_id]
+            # Remove from hibernated agents. A cleanup that ran during the
+            # wake may have removed the record already.
+            self.hibernated_agents.pop(agent_id, None)
             
             self.logger.info(f"Agent {agent_id} woken successfully")
             

@@ -292,7 +292,10 @@ class AgentControlPlane:
         8. Audit logging (Kernel)
         
         Args:
-            agent_context: Context for the agent making the request
+            agent_context: Context for the agent making the request. When the
+                kernel holds a session with the same ``session_id``, the
+                permission check requires that session to belong to the
+                same agent and to allow the action as well.
             action_type: Type of action to execute
             parameters: Parameters for the action
             execution_context: Optional execution context (sandboxing, timeouts, etc.)
@@ -647,17 +650,45 @@ class AgentControlPlane:
     def wake_agent(self, agent_id: str) -> Dict[str, Any]:
         """
         Wake up a hibernated agent and restore its state.
+
+        When hibernation removed the session from the kernel
+        (``hibernate_idle_agents``), the restored session is registered
+        again under its original ``session_id``. The kernel checks each
+        request against that session as well as the context the caller
+        passes, so a context kept from before the hibernation grants
+        nothing the restored session lacks. A session the kernel still
+        holds is left as it is. If the session cannot be rebuilt the agent
+        stays hibernated and the wake can be retried.
         
         Args:
             agent_id: Agent identifier to wake
             
         Returns:
-            Restored agent state
+            Agent state as read from the state file
         """
         if not self.hibernation_enabled or not self.hibernation_manager:
             raise RuntimeError("Hibernation is not enabled")
         
-        return self.hibernation_manager.wake_agent(agent_id)
+        def install_session(state: Dict[str, Any]) -> None:
+            # Put the restored session back into the kernel, which checks
+            # requests against it. hibernate_idle_agents removes the session
+            # on the way out; without this the caller had to rebuild an
+            # AgentContext from the returned dict by hand.
+            context = AgentContext(
+                agent_id=agent_id,
+                session_id=state["session_id"],
+                created_at=state["created_at"],
+                permissions=dict(state.get("permissions") or {}),
+                metadata=dict(state.get("metadata") or {}),
+            )
+            # A direct hibernate_agent call leaves the session in the
+            # kernel. Keep that live session rather than the copy on disk:
+            # a permission revoked on it since must not come back.
+            self.kernel.active_sessions.setdefault(context.session_id, context)
+
+        # The manager runs install_session before it drops the hibernation
+        # record, so a wake that fails there can be retried.
+        return self.hibernation_manager.wake_agent(agent_id, on_restored=install_session)
     
     def is_agent_hibernated(self, agent_id: str) -> bool:
         """Check if an agent is currently hibernated"""
@@ -688,23 +719,23 @@ class AgentControlPlane:
         hibernated = []
         
         for agent_id in idle_agents:
-            # Get agent context from active sessions
-            if agent_id in self.kernel.active_sessions:
-                session_id = None
-                for sid, ctx in self.kernel.active_sessions.items():
-                    if ctx.agent_id == agent_id:
-                        session_id = sid
-                        break
-                
-                if session_id:
-                    agent_context = self.kernel.active_sessions[session_id]
-                    try:
-                        self.hibernate_agent(agent_id, agent_context)
-                        hibernated.append(agent_id)
-                        # Remove from active sessions
-                        del self.kernel.active_sessions[session_id]
-                    except Exception as e:
-                        self.kernel.logger.error(f"Failed to hibernate idle agent {agent_id}: {e}")
+            # active_sessions is keyed by session_id, so look the agent up
+            # by the agent_id on each context.
+            session_id = None
+            for sid, ctx in self.kernel.active_sessions.items():
+                if ctx.agent_id == agent_id:
+                    session_id = sid
+                    break
+            
+            if session_id:
+                agent_context = self.kernel.active_sessions[session_id]
+                try:
+                    self.hibernate_agent(agent_id, agent_context)
+                    hibernated.append(agent_id)
+                    # Remove from active sessions
+                    del self.kernel.active_sessions[session_id]
+                except Exception as e:
+                    self.kernel.logger.error(f"Failed to hibernate idle agent {agent_id}: {e}")
         
         return hibernated
     
@@ -770,7 +801,7 @@ class AgentControlPlane:
         state = {
             "session_id": agent_context.session_id,
             "created_at": agent_context.created_at.isoformat(),
-            "permissions": {str(k): v.value for k, v in agent_context.permissions.items()},
+            "permissions": {k.value: v.value for k, v in agent_context.permissions.items()},
             "metadata": agent_context.metadata
         }
         
