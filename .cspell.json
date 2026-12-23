@@ -135,7 +135,8 @@
     "rngs",
     "keygen",
     "csprng",
-    "CSPRNG"
+    "CSPRNG",
+    "vulns"
   ],
   "ignorePaths": [
     "**/node_modules/**",
