@@ -21,7 +21,7 @@ class OpenAICompatibleLanguageModel:
     ) -> None:
         self.api_base = (api_base or os.getenv("ACS_GENERATOR_API_BASE") or "https://api.openai.com/v1").rstrip("/")
         self.api_key = api_key or os.getenv("ACS_GENERATOR_API_KEY")
-        self.model = model or os.getenv("ACS_GENERATOR_MODEL") or "gpt-4o-mini"
+        self.model = model or os.getenv("ACS_GENERATOR_MODEL") or "gpt-4o"
         self.api_version = api_version or os.getenv("ACS_GENERATOR_API_VERSION")
         self.is_azure = self.api_version is not None or _is_azure_api_base(self.api_base)
 
