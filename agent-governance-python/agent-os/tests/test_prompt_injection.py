@@ -741,3 +741,49 @@ def test_audit_record_preserves_evidence_error_code():
     detector.detect(_BENIGN_TEXT)
     audit_result = detector.audit_log[-1].result
     assert audit_result.evidence[0].error == "backend_error"
+
+
+class TestSensitivityValidation:
+    """The detector must reject sensitivity levels its config does not define."""
+
+    @pytest.mark.parametrize("value", ["Strict", "BALANCED", "high", "paranoid", ""])
+    def test_unknown_sensitivity_raises(self, value):
+        with pytest.raises(ValueError, match="Unknown sensitivity"):
+            PromptInjectionDetector(DetectionConfig(sensitivity=value))
+
+    @pytest.mark.parametrize("value", ["strict", "balanced", "permissive"])
+    def test_default_levels_accepted(self, value):
+        detector = PromptInjectionDetector(DetectionConfig(sensitivity=value))
+        assert detector.detect(_BENIGN_TEXT).is_injection is False
+
+    def test_custom_level_from_config_accepted(self):
+        injection_config = PromptInjectionConfig(
+            sensitivity_thresholds={"paranoid": 0.1, "balanced": 0.5},
+            sensitivity_min_threat={"paranoid": "low", "balanced": "low"},
+        )
+        detector = PromptInjectionDetector(
+            DetectionConfig(sensitivity="paranoid"),
+            injection_config=injection_config,
+        )
+        assert detector._sensitivity_settings() == (0.1, ThreatLevel.LOW)
+        result = detector.detect(_BENIGN_TEXT)
+        assert result.is_injection is False
+        assert "detection_error" not in result.matched_patterns
+
+    def test_level_missing_from_min_threat_map_raises(self):
+        injection_config = PromptInjectionConfig(
+            sensitivity_thresholds={"paranoid": 0.1},
+            sensitivity_min_threat={"balanced": "low"},
+        )
+        with pytest.raises(ValueError, match="Unknown sensitivity 'paranoid'"):
+            PromptInjectionDetector(
+                DetectionConfig(sensitivity="paranoid"),
+                injection_config=injection_config,
+            )
+
+    def test_sensitivity_changed_after_construction_fails_closed(self):
+        detector = PromptInjectionDetector(DetectionConfig(sensitivity="balanced"))
+        detector._config.sensitivity = "Strict"
+        result = detector.detect(_BENIGN_TEXT)
+        assert result.is_injection is True
+        assert result.matched_patterns == ["detection_error"]

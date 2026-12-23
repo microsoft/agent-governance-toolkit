@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -36,7 +36,9 @@ class DetectInjectionRequest(BaseModel):
     text: str = Field(..., description="Input text to screen")
     source: str = Field(default="api", description="Source identifier")
     canary_tokens: list[str] | None = Field(default=None, description="Canary tokens to check")
-    sensitivity: str = Field(default="balanced", description="Detection sensitivity")
+    sensitivity: Literal["strict", "balanced", "permissive"] = Field(
+        default="balanced", description="Detection sensitivity"
+    )
 
 
 class DetectBatchRequest(BaseModel):
@@ -46,7 +48,9 @@ class DetectBatchRequest(BaseModel):
         ..., description="List of dicts with 'text' and optional 'source' keys"
     )
     canary_tokens: list[str] | None = Field(default=None, description="Canary tokens to check")
-    sensitivity: str = Field(default="balanced", description="Detection sensitivity")
+    sensitivity: Literal["strict", "balanced", "permissive"] = Field(
+        default="balanced", description="Detection sensitivity"
+    )
 
 
 class PolicyEvalRequest(BaseModel):

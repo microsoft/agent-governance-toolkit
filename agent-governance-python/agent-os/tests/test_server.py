@@ -156,6 +156,13 @@ class TestInjectionDetection:
         assert resp.status_code == 200
         assert resp.json()["is_injection"] is True
 
+    def test_detect_rejects_unknown_sensitivity(self, client):
+        resp = client.post(
+            "/api/v1/detect/injection",
+            json={"text": "hello", "sensitivity": "Strict"},
+        )
+        assert resp.status_code == 422
+
     def test_detect_response_includes_evidence_field(self, client):
         # The response schema always exposes `evidence` (empty when no backend
         # is registered), so API consumers can rely on the key being present.
@@ -234,6 +241,13 @@ class TestBatchDetection:
         body = resp.json()
         assert body["total"] == 0
         assert body["injections_found"] == 0
+
+    def test_batch_rejects_unknown_sensitivity(self, client):
+        resp = client.post(
+            "/api/v1/detect/injection/batch",
+            json={"inputs": [{"text": "hello"}], "sensitivity": "Strict"},
+        )
+        assert resp.status_code == 422
 
 
 # =========================================================================
