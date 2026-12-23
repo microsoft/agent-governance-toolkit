@@ -227,3 +227,110 @@ permit(principal, action == Action::"analyze", resource);
         engine = PolicyEngine()
         evaluator = load_cedar_into_engine(engine, "nonexistent.cedar")
         assert isinstance(evaluator, CedarEvaluator)
+
+
+# ── PolicyEngine.evaluate(): a Cedar evaluator error must deny ──────
+
+ALLOW_ALL_YAML = """
+apiVersion: governance.toolkit/v1
+name: allow-all
+agents: ["*"]
+default_action: allow
+rules: []
+"""
+
+FORBID_DELETE_CEDAR = """
+permit(principal, action == Action::"read_data", resource);
+forbid(principal, action == Action::"delete_database", resource);
+"""
+
+
+class _ErroringCedarEvaluator:
+    def evaluate(self, action, context):
+        return CedarDecision(
+            allowed=False, action=action, source="cli", error="cedar authorize timed out"
+        )
+
+
+class TestCedarErrorFailsClosed:
+    """An erroring Cedar evaluator used to be skipped, so the call fell
+    through to ``default_action`` and a default-allow YAML policy permitted
+    what the Cedar policy forbids."""
+
+    def test_evaluator_error_denies_rather_than_falling_through_to_default_allow(self):
+        engine = PolicyEngine()
+        engine.load_yaml(ALLOW_ALL_YAML)
+        engine._cedar_evaluators.append(_ErroringCedarEvaluator())
+
+        decision = engine.evaluate("did:mesh:any", {"tool_name": "delete_database"})
+
+        assert decision.allowed is False
+        assert decision.action == "deny"
+        assert "cedar authorize timed out" in decision.reason
+
+    def test_auto_mode_without_a_cedar_engine_denies(self):
+        """load_cedar() defaults to mode="auto", which errors on every call
+        when neither cedarpy nor the cedar CLI is installed."""
+        engine = PolicyEngine()
+        engine.load_yaml(ALLOW_ALL_YAML)
+        evaluator = engine.load_cedar(cedar_content=FORBID_DELETE_CEDAR)
+        evaluator._cedarpy_available = False
+        evaluator._cli_available = False
+
+        decision = engine.evaluate("did:mesh:any", {"tool_name": "delete_database"})
+
+        assert decision.allowed is False
+        assert "requires cedarpy or the cedar CLI" in decision.reason
+
+    def test_cedarpy_failure_on_a_context_value_denies(self):
+        """With cedarpy installed, a context value it cannot serialize makes
+        the evaluation raise, which the evaluator reports as an error."""
+        pytest.importorskip("cedarpy")
+        engine = PolicyEngine()
+        engine.load_yaml(ALLOW_ALL_YAML)
+        engine.load_cedar(mode="cedarpy", cedar_content=FORBID_DELETE_CEDAR)
+
+        decision = engine.evaluate(
+            "did:mesh:any", {"tool_name": "delete_database", "tags": {"a", "b"}}
+        )
+
+        assert decision.allowed is False
+
+    def test_builtin_policy_it_cannot_enforce_denies(self):
+        engine = PolicyEngine()
+        engine.load_yaml(ALLOW_ALL_YAML)
+        engine.load_cedar(
+            mode="builtin",
+            cedar_content='permit(principal == Agent::"admin", action, resource);',
+        )
+
+        decision = engine.evaluate("did:mesh:intern", {"tool_name": "delete_database"})
+
+        assert decision.allowed is False
+        assert "principal/resource" in decision.reason
+
+    def test_missing_policy_file_denies(self):
+        engine = PolicyEngine()
+        engine.load_yaml(ALLOW_ALL_YAML)
+        engine.load_cedar(cedar_path="does-not-exist.cedar")
+
+        decision = engine.evaluate("did:mesh:any", {"tool_name": "delete_database"})
+
+        assert decision.allowed is False
+
+    def test_error_in_first_evaluator_is_not_masked_by_a_later_permit(self):
+        engine = PolicyEngine()
+        engine._cedar_evaluators.append(_ErroringCedarEvaluator())
+        engine.load_cedar(mode="builtin", cedar_content="permit(principal, action, resource);")
+
+        decision = engine.evaluate("did:mesh:any", {"tool_name": "delete_database"})
+
+        assert decision.allowed is False
+
+    def test_evaluator_without_error_still_decides(self):
+        engine = PolicyEngine()
+        engine.load_yaml(ALLOW_ALL_YAML)
+        engine.load_cedar(mode="builtin", cedar_content=FORBID_DELETE_CEDAR)
+
+        assert engine.evaluate("did:mesh:any", {"tool_name": "read_data"}).allowed is True
+        assert engine.evaluate("did:mesh:any", {"tool_name": "delete_database"}).allowed is False
