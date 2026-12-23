@@ -123,6 +123,23 @@ export class CascadeContainmentManager {
         );
       }
 
+      // The new link also lengthens the chains of every agent that already
+      // depends on fromAgent, so check each of them against its own tier.
+      const upstream = new Set<string>();
+      this.collectDependents(fromAgent, upstream);
+      upstream.delete(fromAgent);
+      const distances = new Map<string, number>();
+      for (const agentId of upstream) {
+        const agentPolicy = this.getPolicyForAgent(agentId);
+        const agentDepth = this.getDistanceTo(agentId, fromAgent, upstream, distances) + depth;
+        if (agentDepth > agentPolicy.maxDependencyDepth) {
+          throw new Error(
+            `Dependency depth ${agentDepth} for agent "${agentId}" exceeds max ` +
+              `(${agentPolicy.maxDependencyDepth}) for tier ${this.nodes.get(agentId)!.trustTier}`,
+          );
+        }
+      }
+
       from.dependencies.push(toAgent);
       to.dependents.push(fromAgent);
 
@@ -379,18 +396,59 @@ export class CascadeContainmentManager {
     return count;
   }
 
-  private getDepthTo(agentId: string, visited = new Set<string>()): number {
-    if (visited.has(agentId)) return 0;
-    visited.add(agentId);
+  /**
+   * Longest dependency chain below `agentId`. `memo` caches each agent's
+   * result, so the walk is linear in the size of the graph; `path` holds
+   * the agents on the current chain only, so a cycle stops the walk.
+   */
+  private getDepthTo(
+    agentId: string,
+    memo = new Map<string, number>(),
+    path = new Set<string>(),
+  ): number {
+    const cached = memo.get(agentId);
+    if (cached !== undefined) return cached;
+    if (path.has(agentId)) return 0;
 
     const node = this.nodes.get(agentId);
     if (!node || node.dependencies.length === 0) return 0;
 
+    path.add(agentId);
     let maxDepth = 0;
     for (const dep of node.dependencies) {
-      maxDepth = Math.max(maxDepth, 1 + this.getDepthTo(dep, visited));
+      maxDepth = Math.max(maxDepth, 1 + this.getDepthTo(dep, memo, path));
     }
+    path.delete(agentId);
+    memo.set(agentId, maxDepth);
     return maxDepth;
+  }
+
+  /**
+   * Longest chain from `agentId` down to `target`, following only agents in
+   * `upstream` (the agents that depend on `target`). Memoized like getDepthTo.
+   */
+  private getDistanceTo(
+    agentId: string,
+    target: string,
+    upstream: Set<string>,
+    memo: Map<string, number>,
+    path = new Set<string>(),
+  ): number {
+    if (agentId === target) return 0;
+    const cached = memo.get(agentId);
+    if (cached !== undefined) return cached;
+    if (path.has(agentId)) return 0;
+
+    path.add(agentId);
+    let maxDistance = 0;
+    for (const dep of this.nodes.get(agentId)?.dependencies ?? []) {
+      if (dep === target || upstream.has(dep)) {
+        maxDistance = Math.max(maxDistance, 1 + this.getDistanceTo(dep, target, upstream, memo, path));
+      }
+    }
+    path.delete(agentId);
+    memo.set(agentId, maxDistance);
+    return maxDistance;
   }
 
   private collectDependents(agentId: string, visited: Set<string>): void {
