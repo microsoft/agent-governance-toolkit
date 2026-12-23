@@ -7,6 +7,11 @@
   `BaseQueryEngine` or `BaseRetriever` with the same four governance
   controls (collection ACL, rate limiting, content scanning, audit logging)
 
+### Fixed
+- `RateLimiter.check()` now reads the clock while holding the lock. A caller
+  delayed before acquiring the lock could insert an older timestamp after a
+  newer one, causing the limiter to expire entries early and admit extra calls.
+
 ## 0.1.0 (2026-05-05)
 
 Initial release.
