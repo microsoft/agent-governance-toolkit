@@ -172,6 +172,30 @@ func TestSQL_CTE_ClassifiesInnerVerb(t *testing.T) {
 	}
 }
 
+// A CTE terminated by an unrecognized verb must be UNKNOWN with all-empty
+// facets, not classified by the CTE body's SELECT (regression for #4559).
+func TestSQL_CTEWithUnknownVerbIsUnknown(t *testing.T) {
+	f := sql("WITH x AS (SELECT id FROM users) FROBNICATE y")
+	if f["verb"] != "UNKNOWN" {
+		t.Fatalf("verb = %v, want UNKNOWN", f["verb"])
+	}
+	if f["tables"] != "" || f["target"] != "" || f["functions"] != "" {
+		t.Fatalf("expected all-empty facets, got %v", f)
+	}
+}
+
+// An unrecognized leading verb must yield all-empty facets (no leaked
+// tables/target), not just verb=UNKNOWN (regression for #4559).
+func TestSQL_UnknownVerbHasNoTables(t *testing.T) {
+	f := sql("FROBNICATE secrets FROM protected")
+	if f["verb"] != "UNKNOWN" {
+		t.Fatalf("verb = %v, want UNKNOWN", f["verb"])
+	}
+	if f["tables"] != "" || f["target"] != "" || f["functions"] != "" {
+		t.Fatalf("expected all-empty facets, got %v", f)
+	}
+}
+
 func TestSQL_InsertTargetIsWrittenObject(t *testing.T) {
 	f := sql("INSERT INTO protected SELECT * FROM source")
 	if f["target"] != "protected" {

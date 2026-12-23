@@ -212,6 +212,13 @@ describe('extractSqlFacets', () => {
     expect(f.verb).toBe('SELECT');
   });
 
+  it('CTE terminated by an unrecognized verb is UNKNOWN with empty facets', () => {
+    const f = extractSqlFacets({
+      query: 'WITH x AS (SELECT id FROM users) FROBNICATE y',
+    });
+    expect(f).toEqual({ verb: 'UNKNOWN', target: '', tables: '', functions: '' });
+  });
+
   it('INSERT INTO target SELECT FROM src → target is written object', () => {
     const f = extractSqlFacets({
       query: 'INSERT INTO protected SELECT * FROM source',

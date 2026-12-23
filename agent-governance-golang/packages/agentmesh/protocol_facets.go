@@ -252,6 +252,14 @@ func ExtractSQLFacets(sub map[string]any) map[string]any {
 		verb = "UNKNOWN"
 	}
 
+	// An unrecognized verb yields no reliable target/tables/functions. Return
+	// the all-empty UNKNOWN facets rather than leaking identifiers extracted
+	// by the generic clause regexes, matching the TypeScript port and the
+	// documented contract (unknown verb -> all-empty facets).
+	if verb == "UNKNOWN" {
+		return unknownSQL()
+	}
+
 	tables := extractTables(query, verb)
 	functions := extractFunctions(query)
 	target := pickTarget(query, verb, tables)
@@ -361,7 +369,9 @@ func splitSQLStatements(sql string) []string {
 }
 
 // detectCTEInnerVerb finds the first DML keyword at top-level paren depth in
-// a WITH-prefixed query. Falls back to SELECT.
+// a WITH-prefixed query. If no terminating DML keyword exists (e.g. an
+// unrecognized verb such as FROBNICATE), returns UNKNOWN so the caller fails
+// closed instead of defaulting to SELECT.
 func detectCTEInnerVerb(query string) string {
 	depth := 0
 	var quote rune
@@ -418,7 +428,7 @@ func detectCTEInnerVerb(query string) string {
 			token.Reset()
 		}
 	}
-	return "SELECT"
+	return "UNKNOWN"
 }
 
 func extractTables(query string, verb string) []string {
