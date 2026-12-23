@@ -397,12 +397,29 @@ class AgentKernel:
         return self.audit_log.copy()
 
     def _check_permission(self, request: ExecutionRequest) -> bool:
-        """Check if agent has permission for the requested action"""
+        """
+        Check if agent has permission for the requested action
+
+        The context on the request must allow the action. When the kernel
+        holds a session with the same ``session_id`` and the context is
+        not that object (a copy, or one kept from before a hibernation),
+        the session must belong to the same agent and allow the action
+        as well.
+        """
         required_level = self._get_required_permission_level(request.action_type)
         agent_level = request.agent_context.permissions.get(
             request.action_type, PermissionLevel.NONE
         )
-        return agent_level.value >= required_level.value
+        if not agent_level.value >= required_level.value:
+            return False
+
+        session = self.active_sessions.get(request.agent_context.session_id)
+        if session is None or session is request.agent_context:
+            return True
+        if session.agent_id != request.agent_context.agent_id:
+            return False
+        session_level = session.permissions.get(request.action_type, PermissionLevel.NONE)
+        return session_level.value >= required_level.value
 
     def _validate_policies(self, request: ExecutionRequest) -> bool:
         """Validate request against all applicable policy rules"""

@@ -8,6 +8,7 @@ import pytest
 import os
 import json
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -19,7 +20,7 @@ from agent_control_plane import (
     HibernationFormat,
     AgentState,
 )
-from agent_control_plane.agent_kernel import ActionType, PermissionLevel
+from agent_control_plane.agent_kernel import ActionType, AgentContext, PermissionLevel
 from agent_control_plane.agent_hibernation import AgentState as HibernationAgentState
 
 
@@ -347,6 +348,212 @@ class TestControlPlaneHibernation:
         assert restored.agent_id == agent.agent_id
         assert restored.created_at == agent.created_at
         assert restored.permissions == {ActionType.FILE_READ: PermissionLevel.READ_WRITE}
+        assert cp.kernel.active_sessions[agent.session_id] is restored
+
+    def _hibernate_idle_agent(self, permissions):
+        """Create an agent and hibernate it through hibernate_idle_agents"""
+        cp = AgentControlPlane(
+            enable_hibernation=True,
+            hibernation_config=HibernationConfig(
+                storage_path=tempfile.mkdtemp(),
+                idle_timeout_seconds=0
+            )
+        )
+        agent = cp.create_agent("test-agent", permissions=permissions)
+        cp.record_agent_activity(agent.agent_id)
+        assert cp.hibernate_idle_agents() == [agent.agent_id]
+        assert agent.session_id not in cp.kernel.active_sessions
+        return cp, agent
+
+    def _wider_copy(self, agent):
+        """A context for the same session that also claims code execution"""
+        return AgentContext(
+            agent_id=agent.agent_id,
+            session_id=agent.session_id,
+            created_at=agent.created_at,
+            permissions={
+                ActionType.FILE_READ: PermissionLevel.READ_ONLY,
+                ActionType.CODE_EXECUTION: PermissionLevel.ADMIN,
+            },
+        )
+
+    def test_execute_action_checks_restored_session_after_wake(self):
+        """After a wake, the caller's context cannot grant what the restored session lacks"""
+        cp, agent = self._hibernate_idle_agent({ActionType.FILE_READ: PermissionLevel.READ_ONLY})
+        cp.wake_agent(agent.agent_id)
+
+        # The context kept from before the hibernation still works
+        result = cp.execute_action(agent, ActionType.FILE_READ, {"path": "/data/test.txt"})
+        assert result["success"] is True
+
+        # A context that names another agent cannot use the session
+        borrowed = AgentContext(
+            agent_id="other-agent",
+            session_id=agent.session_id,
+            created_at=agent.created_at,
+            permissions={ActionType.FILE_READ: PermissionLevel.READ_ONLY},
+        )
+        result = cp.execute_action(borrowed, ActionType.FILE_READ, {"path": "/data/test.txt"})
+        assert result["success"] is False
+        assert result["status"] == "denied"
+
+        # A context that claims more than was hibernated gains nothing
+        result = cp.execute_action(
+            self._wider_copy(agent), ActionType.CODE_EXECUTION, {"code": "print(1)"}
+        )
+        assert result["success"] is False
+        assert result["status"] == "denied"
+
+        # A context that claims less stays narrow
+        narrower = AgentContext(
+            agent_id=agent.agent_id,
+            session_id=agent.session_id,
+            created_at=agent.created_at,
+            permissions={},
+        )
+        result = cp.execute_action(narrower, ActionType.FILE_READ, {"path": "/data/test.txt"})
+        assert result["success"] is False
+        assert result["status"] == "denied"
+
+        # Tightening the restored session also binds the pre-hibernation object
+        restored = cp.kernel.active_sessions[agent.session_id]
+        restored.permissions[ActionType.FILE_READ] = PermissionLevel.NONE
+        result = cp.execute_action(agent, ActionType.FILE_READ, {"path": "/data/test.txt"})
+        assert result["success"] is False
+        assert result["status"] == "denied"
+
+    def test_wake_keeps_a_session_the_kernel_still_holds(self):
+        """A direct hibernate_agent leaves the session live; wake must not widen it"""
+        cp = AgentControlPlane(
+            enable_hibernation=True,
+            hibernation_config=HibernationConfig(storage_path=tempfile.mkdtemp())
+        )
+        agent = cp.create_agent(
+            "test-agent",
+            permissions={
+                ActionType.FILE_READ: PermissionLevel.READ_ONLY,
+                ActionType.CODE_EXECUTION: PermissionLevel.ADMIN,
+            },
+        )
+        cp.hibernate_agent(agent.agent_id, agent)
+
+        # Revoked while the state file still grants it
+        agent.permissions[ActionType.CODE_EXECUTION] = PermissionLevel.NONE
+        cp.wake_agent(agent.agent_id)
+
+        session = cp.kernel.active_sessions[agent.session_id]
+        assert session is agent
+        result = cp.execute_action(session, ActionType.CODE_EXECUTION, {"code": "print(1)"})
+        assert result["success"] is False
+        assert result["status"] == "denied"
+        result = cp.execute_action(session, ActionType.FILE_READ, {"path": "/data/test.txt"})
+        assert result["success"] is True
+
+    def test_failed_wake_keeps_record_and_can_be_retried(self):
+        """A wake that cannot rebuild the session leaves the agent hibernated"""
+        cp, agent = self._hibernate_idle_agent({ActionType.FILE_READ: PermissionLevel.READ_ONLY})
+        state_file = cp.hibernation_manager.hibernated_agents[agent.agent_id].state_file_path
+        with open(state_file) as f:
+            original = f.read()
+
+        # A state file the session cannot be rebuilt from
+        data = json.loads(original)
+        del data["created_at"]
+        with open(state_file, "w") as f:
+            json.dump(data, f)
+
+        with pytest.raises(KeyError):
+            cp.wake_agent(agent.agent_id)
+
+        # Nothing was installed and the record is still there
+        assert cp.is_agent_hibernated(agent.agent_id)
+        assert cp.hibernation_manager.agent_states[agent.agent_id] == HibernationAgentState.HIBERNATED
+        assert agent.session_id not in cp.kernel.active_sessions
+
+        # Repair the file and wake again
+        with open(state_file, "w") as f:
+            f.write(original)
+        cp.wake_agent(agent.agent_id)
+
+        assert not cp.is_agent_hibernated(agent.agent_id)
+        restored = cp.kernel.active_sessions[agent.session_id]
+        assert restored.permissions == {ActionType.FILE_READ: PermissionLevel.READ_ONLY}
+        result = cp.execute_action(agent, ActionType.FILE_READ, {"path": "/data/test.txt"})
+        assert result["success"] is True
+        result = cp.execute_action(
+            self._wider_copy(agent), ActionType.CODE_EXECUTION, {"code": "print(1)"}
+        )
+        assert result["success"] is False
+        assert result["status"] == "denied"
+
+    @pytest.mark.parametrize("field", ["agent_id", "session_id"])
+    def test_wake_rejects_state_file_for_another_session(self, field):
+        """A state file that names another agent or session is not installed"""
+        cp, agent = self._hibernate_idle_agent({ActionType.FILE_READ: PermissionLevel.READ_ONLY})
+        other = cp.create_agent(
+            "other-agent",
+            permissions={ActionType.FILE_READ: PermissionLevel.READ_ONLY},
+        )
+        state_file = cp.hibernation_manager.hibernated_agents[agent.agent_id].state_file_path
+        with open(state_file) as f:
+            data = json.load(f)
+        data[field] = getattr(other, field)
+        data["permissions"] = {}
+        with open(state_file, "w") as f:
+            json.dump(data, f)
+
+        with pytest.raises(ValueError, match="does not belong"):
+            cp.wake_agent(agent.agent_id)
+
+        assert cp.kernel.active_sessions[other.session_id] is other
+        assert agent.session_id not in cp.kernel.active_sessions
+        assert cp.is_agent_hibernated(agent.agent_id)
+
+    def test_concurrent_wake_restores_the_record_once(self):
+        """A second wake of the same agent is refused while the first is in progress"""
+        cp, agent = self._hibernate_idle_agent({ActionType.FILE_READ: PermissionLevel.READ_ONLY})
+        manager = cp.hibernation_manager
+        deserialize = manager.deserialize_agent_state
+        first_reading = threading.Event()
+        release_first = threading.Event()
+
+        def slow_deserialize(state):
+            # Hold the first wake part way through; later calls run straight on
+            if not first_reading.is_set():
+                first_reading.set()
+                assert release_first.wait(timeout=5)
+            return deserialize(state)
+
+        manager.deserialize_agent_state = slow_deserialize
+        errors = []
+
+        def first_wake():
+            try:
+                cp.wake_agent(agent.agent_id)
+            except Exception as e:
+                errors.append(e)
+
+        thread = threading.Thread(target=first_wake)
+        thread.start()
+        try:
+            assert first_reading.wait(timeout=5)
+            # Twice: a refused wake must not release the first wake's claim
+            for _ in range(2):
+                with pytest.raises(ValueError, match="already being woken"):
+                    cp.wake_agent(agent.agent_id)
+            assert agent.session_id not in cp.kernel.active_sessions
+        finally:
+            release_first.set()
+            thread.join(timeout=5)
+
+        assert errors == []
+        assert not cp.is_agent_hibernated(agent.agent_id)
+        restored = cp.kernel.active_sessions[agent.session_id]
+        assert restored.permissions == {ActionType.FILE_READ: PermissionLevel.READ_ONLY}
+
+        # The record is gone, so a later wake cannot put the session back again
+        with pytest.raises(ValueError, match="is not hibernated"):
+            cp.wake_agent(agent.agent_id)
         assert cp.kernel.active_sessions[agent.session_id] is restored
 
     def test_time_travel_snapshot_uses_enum_value_keys(self):
