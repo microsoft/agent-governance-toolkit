@@ -312,7 +312,7 @@ class TestCedarErrorFailsClosed:
     def test_missing_policy_file_denies(self):
         engine = PolicyEngine()
         engine.load_yaml(ALLOW_ALL_YAML)
-        engine.load_cedar(cedar_path="does-not-exist.cedar")
+        engine.load_cedar(mode="builtin", cedar_path="does-not-exist.cedar")
 
         decision = engine.evaluate("did:mesh:any", {"tool_name": "delete_database"})
 
