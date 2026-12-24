@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 """Tests for AgentMesh Plugin Marketplace."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -21,6 +22,16 @@ from agentmesh.marketplace import (
     save_manifest,
     verify_signature,
 )
+from agentmesh.marketplace import _marketplace_impl as _impl_mod
+from agentmesh.marketplace import manifest as _manifest_mod
+
+# The two agent-mesh copies of PluginManifest. Imported directly because when
+# agent_marketplace is installed, agentmesh.marketplace re-exports its classes,
+# which would leave the agent-mesh copies themselves untested.
+_AGENT_MESH_MANIFESTS = [
+    pytest.param(_manifest_mod, id="manifest"),
+    pytest.param(_impl_mod, id="marketplace_impl"),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -95,6 +106,99 @@ class TestPluginManifest:
         m1 = _make_manifest()
         m2 = _make_manifest(signature="abc123")
         assert m1.signable_bytes() == m2.signable_bytes()
+
+    @pytest.mark.parametrize("module", _AGENT_MESH_MANIFESTS)
+    def test_signable_bytes_is_canonical_json(self, module) -> None:
+        """Regression: both agent-mesh copies used yaml.dump(sort_keys=True),
+        which embeds Python-specific tags and varies with PyYAML release, so
+        signatures did not verify against manifests signed through
+        agent_marketplace. The signed bytes must be canonical JSON: sorted
+        keys, no whitespace, ASCII-safe escaping.
+        """
+        encoded = module.PluginManifest(
+            name="test-plugin",
+            version="1.0.0",
+            description="A test plugin",
+            author="tester@example.com",
+            plugin_type=module.PluginType.INTEGRATION,
+        ).signable_bytes()
+
+        # yaml.dump output is not parseable as JSON; this must not raise.
+        decoded = json.loads(encoded.decode("ascii"))
+        assert decoded["name"] == "test-plugin"
+        assert decoded["plugin_type"] == "integration"
+        assert "signature" not in decoded
+        # agent_marketplace signs these three fields; the agent-mesh schema
+        # has no such fields, so it signs them as null for byte equality.
+        for field in ("artifact_sha256", "artifact_url", "organization"):
+            assert decoded[field] is None
+        assert encoded == json.dumps(
+            decoded,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")
+
+    @pytest.mark.parametrize("module", _AGENT_MESH_MANIFESTS)
+    def test_signable_bytes_digest_is_pinned(self, module) -> None:
+        """Pins the signed bytes to sha256(4fe8a9a3...).
+
+        Any change to the serialization (or to the manifest field set, since
+        null-valued optional fields are included) changes every existing
+        signature and must be treated as a breaking format change.
+        """
+        m = module.PluginManifest(
+            name="example-validator",
+            version="1.0.0",
+            description="Example plugin",
+            author="alice@example.com",
+            plugin_type=module.PluginType.VALIDATOR,
+        )
+        assert (
+            hashlib.sha256(m.signable_bytes()).hexdigest()
+            == "4fe8a9a3b6ce28041d41f9b9581343c30da5554d54cdd333ca25478f6b3182a9"
+        )
+
+    def test_both_agentmesh_copies_produce_identical_bytes(self) -> None:
+        kwargs = dict(
+            name="test-plugin",
+            version="1.0.0",
+            description="A test plugin",
+            author="tester@example.com",
+        )
+        a = _manifest_mod.PluginManifest(
+            **kwargs, plugin_type=_manifest_mod.PluginType.INTEGRATION
+        )
+        b = _impl_mod.PluginManifest(**kwargs, plugin_type=_impl_mod.PluginType.INTEGRATION)
+        assert a.signable_bytes() == b.signable_bytes()
+
+    @pytest.mark.parametrize("module", _AGENT_MESH_MANIFESTS)
+    def test_signable_bytes_matches_agent_marketplace(self, module) -> None:
+        """Cross-package pin: both agent-mesh copies and the canonical
+        implementation must sign the same bytes for the same manifest.
+
+        Skipped when agent_marketplace is not installed; the pinned digest
+        above covers that case.
+        """
+        agent_marketplace = pytest.importorskip("agent_marketplace")
+
+        ours = module.PluginManifest(
+            name="example-validator",
+            version="1.0.0",
+            description="Example plugin",
+            author="alice@example.com",
+            plugin_type=module.PluginType.VALIDATOR,
+        )
+        theirs = agent_marketplace.PluginManifest(
+            name="example-validator",
+            version="1.0.0",
+            description="Example plugin",
+            author="alice@example.com",
+            plugin_type=agent_marketplace.PluginType.VALIDATOR,
+        )
+        assert ours.signable_bytes() == theirs.signable_bytes()
+
 
 
 class TestManifestIO:

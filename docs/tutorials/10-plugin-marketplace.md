@@ -355,7 +355,8 @@ print(signed.signature)  # → "LS0tLS1CRUdJTi..." (base64-encoded)
 ```
 
 Under the hood, `sign()` calls `manifest.signable_bytes()` to produce a
-deterministic YAML serialisation (excluding the `signature` field), signs those
+deterministic canonical JSON serialisation of the manifest (sorted keys,
+ASCII-safe, no whitespace; excluding the `signature` field), signs those
 bytes with Ed25519, and base64-encodes the result.
 
 ### Accessing the Public Key
