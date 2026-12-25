@@ -55,7 +55,7 @@ dependencies = [
  "cedar-policy",
  "regex",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 1.2.0",
  "serde_json",
  "serde_path_to_error",
  "sha2 0.11.0",
@@ -100,7 +100,7 @@ dependencies = [
  "agent-control-spec",
  "jsonschema",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 1.2.0",
  "serde_json",
  "sha2 0.10.9",
 ]
@@ -124,7 +124,7 @@ dependencies = [
  "regex",
  "regorus",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -1089,6 +1089,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48aa83cc6ac4dc610adf5501a5392b4bcc543b2c1f24eaf77469a96e31ec9abe"
 dependencies = [
  "arraydeque",
+ "smallvec",
+]
+
+[[package]]
+name = "granit-parser"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c0c9c8d86604ffb2ea33fd74af1c56902afeabd6570996f27088cd56cbcdaec"
+dependencies = [
  "smallvec",
 ]
 
@@ -2177,7 +2186,24 @@ dependencies = [
  "annotate-snippets",
  "base64 0.23.1",
  "encoding_rs_io",
- "granit-parser",
+ "granit-parser 1.2.1",
+ "nohash-hasher",
+ "num-traits",
+ "serde_core",
+ "smallvec",
+ "zmij",
+]
+
+[[package]]
+name = "serde-saphyr"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
+dependencies = [
+ "annotate-snippets",
+ "base64 0.23.1",
+ "encoding_rs_io",
+ "granit-parser 3.1.1",
  "nohash-hasher",
  "num-traits",
  "serde_core",
