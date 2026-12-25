@@ -251,6 +251,20 @@ class CedarEvaluator:
             policies=self.policy_content or "",
             entities=self.entities,
         )
+        # Cedar skips a policy that errors and decides with the others, so a
+        # forbid that could not be evaluated denies nothing. Report the error
+        # instead of a decision made without that policy.
+        if response.diagnostics.errors:
+            return CedarDecision(
+                allowed=False,
+                raw_result={
+                    "decision": str(response.decision),
+                    "diagnostics": str(response.diagnostics),
+                },
+                action=action,
+                source="cedarpy",
+                error="; ".join(response.diagnostics.errors),
+            )
         allowed = response.decision == cedarpy.Decision.Allow
         return CedarDecision(
             allowed=allowed,
