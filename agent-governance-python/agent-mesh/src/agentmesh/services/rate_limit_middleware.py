@@ -107,7 +107,10 @@ class RateLimitMiddleware:
                 status_code=429,
                 body={"error": "Too Many Requests", "retry_after": retry_after},
             )
-            resp.headers[HEADER_RETRY_AFTER] = str(round(retry_after, 2))
+            # Retry-After takes a whole number of seconds (RFC 9110). Round up so
+            # clients do not retry early; a bucket that never refills has no value.
+            if math.isfinite(retry_after):
+                resp.headers[HEADER_RETRY_AFTER] = str(math.ceil(retry_after))
             self._add_rate_limit_headers(
                 resp,
                 remaining=result.remaining_tokens,

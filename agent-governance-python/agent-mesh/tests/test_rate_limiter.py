@@ -247,7 +247,16 @@ class TestRateLimitMiddleware:
         resp = mw.handle(req, _ok_handler)
         assert resp.status_code == 429
         assert HEADER_RETRY_AFTER in resp.headers
-        assert float(resp.headers[HEADER_RETRY_AFTER]) > 0
+        assert int(resp.headers[HEADER_RETRY_AFTER]) >= 1
+
+    def test_no_retry_after_header_when_bucket_never_refills(self) -> None:
+        limiter = RateLimiter(per_agent_rate=0, per_agent_capacity=1)
+        mw = RateLimitMiddleware(limiter)
+        req = SimpleRequest(headers={HEADER_AGENT_DID: "did:mesh:agent1"})
+        mw.handle(req, _ok_handler)
+        resp = mw.handle(req, _ok_handler)
+        assert resp.status_code == 429
+        assert HEADER_RETRY_AFTER not in resp.headers
 
     def test_backpressure_header(self) -> None:
         limiter = RateLimiter(
