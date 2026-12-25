@@ -244,6 +244,12 @@ permit(principal, action == Action::"read_data", resource);
 forbid(principal, action == Action::"delete_database", resource);
 """
 
+FORBID_DELETE_PROD_CEDAR = """
+permit(principal, action, resource);
+forbid(principal, action == Action::"delete_database", resource)
+when { context.tags.contains("prod") };
+"""
+
 
 class _ErroringCedarEvaluator:
     def evaluate(self, action, context):
@@ -295,6 +301,35 @@ class TestCedarErrorFailsClosed:
         )
 
         assert decision.allowed is False
+
+    def test_cedarpy_forbid_that_errors_denies(self):
+        """Cedar skips a forbid that reads a missing context attribute, so the
+        permit next to it used to allow the call."""
+        pytest.importorskip("cedarpy")
+        engine = PolicyEngine()
+        engine.load_yaml(ALLOW_ALL_YAML)
+        engine.load_cedar(mode="cedarpy", cedar_content=FORBID_DELETE_PROD_CEDAR)
+
+        decision = engine.evaluate("did:mesh:any", {"tool_name": "delete_database"})
+
+        assert decision.allowed is False
+        assert "tags" in decision.reason
+
+    @pytest.mark.parametrize(
+        ("context", "allowed"),
+        [
+            ({"tool_name": "delete_database", "tags": ["prod"]}, False),
+            ({"tool_name": "delete_database", "tags": ["dev"]}, True),
+            ({"tool_name": "read_data"}, True),
+        ],
+    )
+    def test_cedarpy_forbid_without_error_still_decides(self, context, allowed):
+        pytest.importorskip("cedarpy")
+        engine = PolicyEngine()
+        engine.load_yaml(ALLOW_ALL_YAML)
+        engine.load_cedar(mode="cedarpy", cedar_content=FORBID_DELETE_PROD_CEDAR)
+
+        assert engine.evaluate("did:mesh:any", context).allowed is allowed
 
     def test_builtin_policy_it_cannot_enforce_denies(self):
         engine = PolicyEngine()
