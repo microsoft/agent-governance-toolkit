@@ -499,7 +499,7 @@ This checklist covers Articles 4, 6, 9-15, 26, and 50 based on primary-source re
 | Art. 27 | Fundamental Rights Impact Assessment | Deployers of high-risk systems must perform FRIA before deployment |
 | Art. 43 | Conformity Assessment Procedures | Defines assessment procedures for high-risk systems -- notified body involvement requirements |
 | Art. 49 | EU Database Registration | High-risk systems must be registered before market placement |
-| Art. 62 | Serious Incident Reporting | **Hard legal obligation**: 15-day reporting deadline to market surveillance authorities for serious incidents |
+| Art. 73 | Serious Incident Reporting | **Hard legal obligation**: 15-day general reporting deadline to market surveillance authorities for serious incidents (2 days for a widespread infringement or critical-infrastructure disruption, 10 days for a death) |
 | Art. 72 | Post-Market Monitoring | Providers must establish post-market monitoring systems proportionate to the risk |
 
 Additionally, this checklist does not address GDPR interplay. Art. 26(9) requires deployers to use the system to conduct **Data Protection Impact Assessments** under GDPR Art. 35. A DPO reviewing this checklist should cross-reference against DPIA obligations.

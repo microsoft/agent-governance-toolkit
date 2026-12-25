@@ -25,7 +25,7 @@ owner: agt-maintainers
 | **Trust verification results** | 1 year | Best practice | `TrustHandshake` results |
 | **Approval decisions** | 3 years | SOC 2 CC6.1; Colorado AI Act | `approval_decision` audit entries |
 | **Impact assessments** | Lifetime of agent + 5 years | EU AI Act Art. 9(7) | [impact-assessment-template.md](impact-assessment-template.md) |
-| **Incident reports** | 5 years | SOC 2 CC7.4; EU AI Act Art. 62 | [incident-response-workflow.md](incident-response-workflow.md) |
+| **Incident reports** | 5 years | SOC 2 CC7.4; EU AI Act Art. 73 | [incident-response-workflow.md](incident-response-workflow.md) |
 | **Session state snapshots** | 90 days (or duration of investigation) | Operational | `SessionState` |
 | **OTel traces and metrics** | 90 days | Operational | OTel exporters |
 | **Compliance assessment reports** | 5 years | ISO 42001 A.6.2.3 | Compliance docs |

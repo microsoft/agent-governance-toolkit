@@ -10,7 +10,7 @@ owner: agt-maintainers
 
 > **Purpose**: Define how AI agent governance incidents are classified, triaged,
 > and resolved. Aligns with Colorado AI Act disclosure requirements, EU AI Act
-> Article 62 (serious incident reporting), and NIST AI RMF MANAGE function.
+> Article 73 (serious incident reporting), and NIST AI RMF MANAGE function.
 
 ---
 
@@ -124,8 +124,8 @@ For every incident, collect and preserve:
 - **Who**: Affected consumers
 - **What**: Description of the AI system, the decision made, how to contest it
 
-### EU AI Act (Article 62)
-- **When**: Without undue delay, no later than 15 days after becoming aware
+### EU AI Act (Article 73)
+- **When**: Without undue delay, no later than 15 days after becoming aware (shorter limits apply under Article 73: 2 days for a widespread infringement or a serious disruption of critical infrastructure, 10 days for a death)
 - **Who**: Market surveillance authority of the Member State
 - **What**: Serious incidents involving high-risk AI systems that led to death, serious damage to health, serious disruption to critical infrastructure, or violation of fundamental rights
 
