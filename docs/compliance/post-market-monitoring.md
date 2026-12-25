@@ -83,7 +83,7 @@ histogram_quantile(0.99, rate(agt_policy_latency_ms_bucket[5m]))
 sum(rate(advisory_check_total{outcome!="allow"}[24h]))
 ```
 
-## 2. Serious Incident Reporting (Article 62)
+## 2. Serious Incident Reporting (Article 73)
 
 ### 2.1 What Constitutes a Serious Incident
 
@@ -100,11 +100,11 @@ of a high-risk AI system that directly or indirectly leads to:
 | Event | Deadline |
 |-------|----------|
 | Serious incident discovered | Document immediately |
-| Initial report to market surveillance authority | **Within 15 days** of becoming aware |
+| Initial report to market surveillance authority | **Within 15 days** of becoming aware (general limit); shorter limits apply under Article 73: 2 days for a widespread infringement or a serious disruption of critical infrastructure, 10 days for a death |
 | Updated report (if investigation ongoing) | As new information becomes available |
 | Final report | When investigation concludes |
 
-### 2.3 Report Content (Article 62(2))
+### 2.3 Report Content (Article 73)
 
 | Field | Description | AGT Source |
 |-------|------------|-----------|
@@ -157,7 +157,7 @@ for event in events:
 ### On Incident
 - [ ] Follow [incident response workflow](incident-response-workflow.md)
 - [ ] Preserve audit logs (hash-chained, tamper-evident)
-- [ ] Assess if serious incident per Article 62 criteria
+- [ ] Assess if serious incident per Article 73 criteria
 - [ ] Report to market surveillance authority within 15 days if applicable
 - [ ] Update FRIA if risks have changed
 
