@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 """Tests for token bucket rate limiter and middleware."""
 
+import json
 import time
 
 import pytest
@@ -16,6 +17,7 @@ from agentmesh.services.rate_limit_middleware import (
     HEADER_AGENT_DID,
     HEADER_BACKPRESSURE,
     HEADER_RATELIMIT_REMAINING,
+    HEADER_RATELIMIT_RESET,
     HEADER_RETRY_AFTER,
     RateLimitMiddleware,
     SimpleRequest,
@@ -248,6 +250,17 @@ class TestRateLimitMiddleware:
         assert resp.status_code == 429
         assert HEADER_RETRY_AFTER in resp.headers
         assert int(resp.headers[HEADER_RETRY_AFTER]) >= 1
+        assert resp.body["retry_after"] == int(resp.headers[HEADER_RETRY_AFTER])
+        assert isinstance(resp.body["retry_after"], int)
+
+    def test_retry_after_rounds_up_in_header_and_body(self) -> None:
+        limiter = RateLimiter(per_agent_rate=0.4, per_agent_capacity=1)
+        mw = RateLimitMiddleware(limiter)
+        req = SimpleRequest(headers={HEADER_AGENT_DID: "did:mesh:agent1"})
+        mw.handle(req, _ok_handler)
+        resp = mw.handle(req, _ok_handler)
+        assert resp.headers[HEADER_RETRY_AFTER] == "3"
+        assert resp.body["retry_after"] == 3
 
     def test_no_retry_after_header_when_bucket_never_refills(self) -> None:
         limiter = RateLimiter(per_agent_rate=0, per_agent_capacity=1)
@@ -257,6 +270,10 @@ class TestRateLimitMiddleware:
         resp = mw.handle(req, _ok_handler)
         assert resp.status_code == 429
         assert HEADER_RETRY_AFTER not in resp.headers
+        assert HEADER_RATELIMIT_RESET not in resp.headers
+        assert resp.body == {"error": "Too Many Requests"}
+        # Infinity is not valid JSON and Starlette refuses to serialize it
+        json.dumps(resp.body, allow_nan=False)
 
     def test_backpressure_header(self) -> None:
         limiter = RateLimiter(

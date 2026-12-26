@@ -45,6 +45,15 @@ class SimpleResponse:
     body: Any = None
 
 
+def whole_retry_after(seconds: float) -> int | None:
+    """Round a wait up to the whole seconds that ``Retry-After`` accepts (RFC 9110).
+
+    Rounding up stops clients retrying early. Returns ``None`` for a bucket that
+    never refills, which has no finite wait to advertise.
+    """
+    return math.ceil(seconds) if math.isfinite(seconds) else None
+
+
 class RateLimitMiddleware:
     """Middleware that enforces rate limits on HTTP handlers.
 
@@ -78,7 +87,7 @@ class RateLimitMiddleware:
     ) -> None:
         """Attach rate limit headers to the response."""
         response.headers[HEADER_RATELIMIT_REMAINING] = str(math.floor(remaining))
-        if retry_after is not None and retry_after > 0:
+        if retry_after is not None and math.isfinite(retry_after) and retry_after > 0:
             response.headers[HEADER_RATELIMIT_RESET] = str(round(retry_after, 2))
         if backpressure:
             response.headers[HEADER_BACKPRESSURE] = "true"
@@ -102,15 +111,12 @@ class RateLimitMiddleware:
         result = self._limiter.check(agent_did)
 
         if not result.allowed:
-            retry_after = result.retry_after_seconds or 1.0
-            resp = SimpleResponse(
-                status_code=429,
-                body={"error": "Too Many Requests", "retry_after": retry_after},
-            )
-            # Retry-After takes a whole number of seconds (RFC 9110). Round up so
-            # clients do not retry early; a bucket that never refills has no value.
-            if math.isfinite(retry_after):
-                resp.headers[HEADER_RETRY_AFTER] = str(math.ceil(retry_after))
+            retry_after = whole_retry_after(result.retry_after_seconds or 1.0)
+            body: dict[str, Any] = {"error": "Too Many Requests"}
+            resp = SimpleResponse(status_code=429, body=body)
+            if retry_after is not None:
+                body["retry_after"] = retry_after
+                resp.headers[HEADER_RETRY_AFTER] = str(retry_after)
             self._add_rate_limit_headers(
                 resp,
                 remaining=result.remaining_tokens,

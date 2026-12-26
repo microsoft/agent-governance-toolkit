@@ -1416,8 +1416,8 @@ and decorates responses with standard rate limit headers.
 | Header | Type | When Set | Description |
 | --- | --- | --- | --- |
 | `X-RateLimit-Remaining` | int | Always | Remaining tokens (floor) |
-| `X-RateLimit-Reset` | float | When retry_after > 0 | Seconds until next token |
-| `Retry-After` | float | On 429 response | Standard retry header |
+| `X-RateLimit-Reset` | float | When retry_after > 0 and finite | Seconds until next token |
+| `Retry-After` | int | On 429 response, when the wait is finite | Seconds to wait, rounded up |
 | `X-Backpressure` | string | When backpressure = true | Value: `"true"` |
 
 **[Pure Specification]**
@@ -1447,6 +1447,9 @@ When rate limited, the response body MUST contain:
     "retry_after": <seconds>
 }
 ```
+
+`retry_after` MUST equal the `Retry-After` header. A bucket that never
+refills has no finite wait, so both MUST be omitted.
 
 **[Default Implementation]**
 
