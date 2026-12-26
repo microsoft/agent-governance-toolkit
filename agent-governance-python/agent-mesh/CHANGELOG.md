@@ -133,6 +133,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `PolicyEngine` blocks every call under a zero rate limit. A rule `limit` of
+  `0/<period>` (such as `"0/hour"`) is accepted, but `_is_rate_limited` returned
+  "not limited" whenever the rule had no counter yet for the agent, or its window
+  had just elapsed, before comparing against the count, so the first matching
+  call of every window was allowed. The count is now compared in every case, so
+  a zero limit denies each matching call with `rate_limited=True`. The
+  TypeScript SDK's `PolicyEngine` had the same early return and is fixed too.
 - `MemoryStorageProvider` now expires keys set with `ttl_seconds`. It recorded
   the expiry time but never checked it, so `get`, `exists`, `mget`, `keys`,
   `scan` and the counters kept returning the key forever, unlike

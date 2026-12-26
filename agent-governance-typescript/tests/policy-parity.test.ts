@@ -460,6 +460,21 @@ rules:
       expect(r3.allowed).toBe(false);
       expect(r3.rateLimited).toBe(true);
     });
+
+    it('blocks every call under a zero limit, including the first', () => {
+      const engine = new PolicyEngine();
+      engine.loadPolicy({
+        name: 'zero-limit',
+        agents: ['*'],
+        rules: [{ name: 'api-call', ruleAction: 'allow', limit: '0/hour' }],
+      });
+
+      for (let i = 0; i < 3; i++) {
+        const r = engine.evaluatePolicy('did:test', {});
+        expect(r.allowed).toBe(false);
+        expect(r.rateLimited).toBe(true);
+      }
+    });
   });
 });
 
