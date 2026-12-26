@@ -718,9 +718,9 @@ requirements overlap with other frameworks.
 | MAP 5 (Individual impacts) | C-1, C-2 (Data protection) | A-08 (Excessive Agency) | Art. 10 (Data governance) | P1–P8 (Privacy criteria) |
 | MEASURE 1 (Metrics) | E-1 (SLI/SLO) | — | Art. 9.7 (Testing/metrics) | CC4.1 (Monitoring) |
 | MEASURE 2 (Evaluation) | E-2 (Quality assessment) | — | Art. 9.5 (Testing) | CC7.1 (System monitoring) |
-| MEASURE 3 (Risk tracking) | B-3 (Behavioral baseline) | A-03 (Excessive Agency) | Art. 9.8 (Risk monitoring) | CC7.2 (Change monitoring) |
+| MEASURE 3 (Risk tracking) | B-3 (Behavioral baseline) | A-03 (Excessive Agency) | Art. 9.8 (Risk monitoring) | CC7.2 (Anomaly monitoring) |
 | MEASURE 4 (Feedback) | E-3 (Continuous improvement) | — | Art. 9.9 (Documentation updates) | CC4.2 (Deficiency mgmt) |
-| MANAGE 1 (Risk response) | F-1, F-2 (Circuit breakers, kill switch) | A-06 (Excessive Agency) | Art. 14 (Human oversight) | CC7.3 (Change mgmt) |
+| MANAGE 1 (Risk response) | F-1, F-2 (Circuit breakers, kill switch) | A-06 (Excessive Agency) | Art. 14 (Human oversight) | CC7.4 (Incident response) |
 | MANAGE 2 (Maximize benefits) | — | — | Recital 4 (Innovation balance) | — |
 | MANAGE 3 (Third-party risks) | D-1 through D-5 (Supply chain) | A-05 (Insecure Plugin Design) | Art. 28 (Deployer obligations) | CC9.2 (Vendor mgmt) |
 | MANAGE 4 (Monitoring) | E-1, F-3 (Observability) | A-09 (Overreliance) | Art. 72 (Post-market monitoring) | CC7.1 (System monitoring) |
