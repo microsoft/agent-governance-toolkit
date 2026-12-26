@@ -17,6 +17,7 @@ from fastapi import HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from agentmesh.server import create_base_app, run_server
+from agentmesh.services.rate_limit_middleware import whole_retry_after
 from agentmesh.services.rate_limiter import RateLimiter
 
 logger = logging.getLogger(__name__)
@@ -124,11 +125,13 @@ async def proxy(request: Request, path: str) -> Response:
     agent_did = _extract_agent_did(request)
 
     # Rate limiting
-    if not _rate_limiter.allow(agent_did):
+    limit = _rate_limiter.check(agent_did)
+    if not limit.allowed:
+        wait = whole_retry_after(limit.retry_after_seconds or 1.0)
         raise HTTPException(
             429,
             detail="Rate limit exceeded",
-            headers={"Retry-After": "60"},
+            headers=None if wait is None else {"Retry-After": str(wait)},
         )
 
     # Forward the request

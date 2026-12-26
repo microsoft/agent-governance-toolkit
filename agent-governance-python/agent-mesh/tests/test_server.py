@@ -528,6 +528,24 @@ class TestApiGateway:
         finally:
             api_gateway._client = None
 
+    @pytest.mark.parametrize(
+        ("rate", "expected"),
+        [(10.0, "1"), (0.4, "3"), (0.0, None)],
+        ids=["fast-refill", "rounds-up", "never-refills"],
+    )
+    def test_proxy_retry_after_follows_limiter(self, monkeypatch, rate, expected):
+        from agentmesh.server import api_gateway
+        from agentmesh.services.rate_limiter import RateLimiter
+
+        limiter = RateLimiter(per_agent_rate=rate, per_agent_capacity=1)
+        monkeypatch.setattr(api_gateway, "_rate_limiter", limiter)
+        assert limiter.allow("anonymous")
+
+        resp = self.client.get("/api/v1/policy/check")
+
+        assert resp.status_code == 429
+        assert resp.headers.get("Retry-After") == expected
+
 
 # ── __main__ Module Tests ────────────────────────────────────────────
 
