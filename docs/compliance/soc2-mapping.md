@@ -54,7 +54,7 @@ The Agent Governance Toolkit provides runtime governance infrastructure that add
 | Control | Feature | Location | Coverage |
 |---------|---------|----------|----------|
 | CC1.1 Commitment to integrity | STRIDE-oriented threat model | `docs/security/threat-model.md` | ⚠️ Partial — documents threats, no control ownership |
-| CC1.4 Accountability | RBAC with 4 roles (READER, WRITER, ADMIN, AUDITOR) | `agent-governance-python/agent-os/src/agent_os/integrations/rbac.py:16-30` | ⚠️ Partial — role-to-permission mapping, no personnel tracking |
+| CC1.5 Accountability | RBAC with 4 roles (READER, WRITER, ADMIN, AUDITOR) | `agent-governance-python/agent-os/src/agent_os/integrations/rbac.py:16-30` | ⚠️ Partial — role-to-permission mapping, no personnel tracking |
 
 #### CC5: Control Activities
 
@@ -74,7 +74,7 @@ The Agent Governance Toolkit provides runtime governance infrastructure that add
 | CC6.3 Access removal | Trust decay over time without positive signals, role removal | `agent-governance-python/agent-os/src/agent_os/integrations/rbac.py:94-96` | ⚠️ Partial |
 | CC6.6 Authentication | Ed25519 challenge-response handshake with DoS protection | `agent-governance-python/agent-mesh/src/agentmesh/trust/handshake.py:158-456` | ✅ Covered |
 | CC6.6 Certificate authority | SPIFFE CA with Ed25519 sponsor verification for SVID certificates | `agent-governance-python/agent-mesh/src/agentmesh/core/identity/ca.py:6-44` | ✅ Covered |
-| CC6.7 Privilege restriction | Execution rings (Ring 0–3) enforce privilege tiers; Ring 0 always denied | `agent-governance-python/agent-hypervisor/src/hypervisor/models.py:46-69` | ✅ Covered |
+| CC6.3 Privilege restriction | Execution rings (Ring 0–3) enforce privilege tiers; Ring 0 always denied | `agent-governance-python/agent-hypervisor/src/hypervisor/models.py:46-69` | ✅ Covered |
 | CC6.8 Malicious software prevention | Prompt injection detection (6 regex groups), MCP security scanner, MemoryGuard | `agent-governance-python/agent-os/src/agent_os/prompt_injection.py:147-197`, `mcp_security.py:272+` | ⚠️ Partial |
 
 #### CC7: System Operations
@@ -83,9 +83,9 @@ The Agent Governance Toolkit provides runtime governance infrastructure that add
 |---------|---------|----------|----------|
 | CC7.1 Detection and monitoring | GovernanceAuditLogger with pluggable backends (JSONL, in-memory, logging) | `agent-governance-python/agent-os/src/agent_os/audit_logger.py:19-136` | ✅ Covered |
 | CC7.1 Tamper-evident logging | MerkleAuditChain with SHA-256 hash chaining and inclusion proofs | `agent-governance-python/agent-mesh/src/agentmesh/governance/audit.py:23-344` | ✅ Covered |
-| CC7.2 Change monitoring | Version-controlled ACS manifest with name, version, and description fields | `policy-engine/sdk/python/agent_control_specification/validation.py` | ⚠️ Partial |
-| CC7.3 Vulnerability management | MCP security scanner: tool poisoning, rug pulls, description injection, schema abuse, cross-server attacks, confused deputy | `agent-governance-python/agent-os/src/agent_os/mcp_security.py:300-331` | ⚠️ Partial |
-| CC7.3 Supply chain | SupplyChainGuard: freshly published packages (<7 days), unpinned versions, typosquatting detection | `agent-governance-python/agent-os/src/agent_os/supply_chain.py:72-79` | ⚠️ Partial |
+| CC7.1 Change monitoring | Version-controlled ACS manifest with name, version, and description fields | `policy-engine/sdk/python/agent_control_specification/validation.py` | ⚠️ Partial |
+| CC7.1 Vulnerability management | MCP security scanner: tool poisoning, rug pulls, description injection, schema abuse, cross-server attacks, confused deputy | `agent-governance-python/agent-os/src/agent_os/mcp_security.py:300-331` | ⚠️ Partial |
+| CC7.1 Supply chain | SupplyChainGuard: freshly published packages (<7 days), unpinned versions, typosquatting detection | `agent-governance-python/agent-os/src/agent_os/supply_chain.py:72-79` | ⚠️ Partial |
 | CC7.4 Incident response | Kill switch with 6 kill reasons (BEHAVIORAL_DRIFT, RATE_LIMIT, RING_BREACH, MANUAL, QUARANTINE_TIMEOUT, SESSION_TIMEOUT) | `agent-governance-python/agent-hypervisor/src/hypervisor/security/kill_switch.py:64-136` | ⚠️ Partial |
 | CC7.4 Escalation | EscalationHandler with approval backends, timeout with default-deny, M-of-N quorum, fatigue detection | `agent-governance-python/agent-os/src/agent_os/integrations/escalation.py:48-583` | ✅ Covered |
 
@@ -103,7 +103,7 @@ The Agent Governance Toolkit provides runtime governance infrastructure that add
 |---------|---------|----------|----------|
 | CC9.1 Risk identification | Rogue agent detection — composite behavioral risk scoring: frequency z-scores, entropy deviation, capability profile violations | `agent-governance-python/agent-sre/src/agent_sre/anomaly/rogue_detector.py:276-401` | ✅ Covered |
 | CC9.1 Anomaly detection | Rolling baselines with z-score detection | `agent-governance-python/agent-sre/src/agent_sre/anomaly/detector.py:123` | ✅ Covered |
-| CC9.2 Risk mitigation | Circuit breakers for cascading failure prevention | `agent-governance-python/agent-sre/src/agent_sre/cascade/circuit_breaker.py:90` | ✅ Covered |
+| CC9.1 Risk mitigation | Circuit breakers for cascading failure prevention | `agent-governance-python/agent-sre/src/agent_sre/cascade/circuit_breaker.py:90` | ✅ Covered |
 
 ```python
 # CC6.1 in action: Role-Based Access Control
@@ -138,7 +138,7 @@ audit.log_decision(
 
 - [x] ~~**Kill switch is placeholder**~~ (CC7.4): **Resolved.** `KillSwitch` now registers agents and substitutes, creates `StepHandoff` records, and increments `handoff_success_count` during saga orchestration. See `kill_switch.py:69-178`.
 - [ ] **Detection modules not wired to enforcement** (CC6.8): `PromptInjectionDetector`, `RateLimiter`, `BoundedSemaphore`, `ScopeGuard`, `SupplyChainGuard`, and `MCPSecurityScanner` exist as standalone utilities but are not auto-wired into the `BaseIntegration` enforcement lifecycle. 6 of 10 OWASP risks share this structural gap.
-- [ ] **MCP scanner acknowledges incompleteness** (CC7.3): Line 287 of `mcp_security.py` warns it "uses built-in sample rules that may not cover all MCP tool poisoning techniques."
+- [ ] **MCP scanner acknowledges incompleteness** (CC7.1): Line 287 of `mcp_security.py` warns it "uses built-in sample rules that may not cover all MCP tool poisoning techniques."
 - [ ] **Regex-only prompt injection detection** (CC6.8): No semantic or multilingual detection. English-only regex patterns can be bypassed via paraphrasing.
 - [ ] **No network-level security enforcement** (CC6.6): TLS enforcement and certificate pinning are deferred to deployment configuration.
 - [ ] **Organizational controls not addressed** (CC1–CC4): Board oversight, personnel policies, risk assessment governance, and monitoring activities are organizational obligations outside the toolkit's scope.
@@ -231,10 +231,10 @@ slo = SLO(
 
 | Control | Feature | Location | Coverage |
 |---------|---------|----------|----------|
-| PI1.1 Input validation | AgentControl validates every action against declarative rules before execution | `policy-engine/sdk/python/agent_control_specification/_client.py` | ✅ Covered |
-| PI1.1 Blocked patterns | Substring, regex, and glob pattern blocking on tool arguments | `agent-governance-python/agent-os/src/agent_os/integrations/base.py:695-701` | ✅ Covered |
-| PI1.1 Input sanitization | Command injection detection, shell metacharacter blocking, base64 payload decoding | `agent-governance-python/agent-os/src/agent_os/prompt_injection.py:548-563` | ✅ Covered |
-| PI1.2 Processing completeness | Saga orchestration tracks multi-step workflows with checkpoint_frequency | `agent-governance-python/agent-os/src/agent_os/integrations/base.py` | ⚠️ Partial |
+| PI1.2 Input validation | AgentControl validates every action against declarative rules before execution | `policy-engine/sdk/python/agent_control_specification/_client.py` | ✅ Covered |
+| PI1.2 Blocked patterns | Substring, regex, and glob pattern blocking on tool arguments | `agent-governance-python/agent-os/src/agent_os/integrations/base.py:695-701` | ✅ Covered |
+| PI1.2 Input sanitization | Command injection detection, shell metacharacter blocking, base64 payload decoding | `agent-governance-python/agent-os/src/agent_os/prompt_injection.py:548-563` | ✅ Covered |
+| PI1.3 Processing completeness | Saga orchestration tracks multi-step workflows with checkpoint_frequency | `agent-governance-python/agent-os/src/agent_os/integrations/base.py` | ⚠️ Partial |
 | PI1.3 Accuracy verification | CodeSecurityValidator — AST-based validation of LLM-generated Python code (17 dangerous imports, 22+ dangerous calls, shell/SQL injection, path traversal, secrets) | `agent-governance-python/agent-os/src/agent_os/secure_codegen.py:179-237` | ⚠️ Partial |
 | PI1.3 Drift detection | SequenceMatcher-based drift scoring between baseline and actual output | `agent-governance-python/agent-os/src/agent_os/integrations/base.py:977-1038` | ⚠️ Partial (advisory only) |
 | PI1.3 Accuracy SLIs | ToolCallAccuracy (99.9% target), TaskSuccessRate (99.5% target), HallucinationRate (5% target), CalibrationDelta | `agent-governance-python/agent-sre/src/agent_sre/slo/indicators.py:133-468` | ✅ Covered |
@@ -293,15 +293,15 @@ assert entry.previous_hash != "" or log.entries.index(entry) == 0
 |---------|---------|----------|----------|
 | C1.1 Confidential data identification | PII detection: SSN (`\b\d{3}-\d{2}-\d{4}\b`) and credit card regex patterns in tool parameters | `agent-governance-python/agent-os/src/agent_os/mcp_gateway.py:34-42` | ⚠️ Partial (2 patterns only) |
 | C1.1 Secret detection | 5 regex patterns for API keys, passwords, tokens, AWS keys, private keys in generated code (CRITICAL severity) | `agent-governance-python/agent-os/src/agent_os/secure_codegen.py:346-360` | ⚠️ Partial |
-| C1.2 Data access controls | RBAC with action-level permissions; scoped capabilities with delegation narrowing (child ≤ parent) | `agent-governance-python/agent-os/src/agent_os/integrations/rbac.py:88-92` | ✅ Covered |
-| C1.2 Egress controls | Domain-level egress filtering with first-match-wins and default-deny | `agent-governance-python/agent-os/src/agent_os/egress_policy.py:113-139` | ✅ Covered |
-| C1.2 Cryptographic identity | Ed25519 key pairs for agent identity; DID format `did:agentmesh:{agentId}:{fingerprint}` | `agent-governance-python/agent-mesh/src/agentmesh/trust/handshake.py` | ✅ Covered |
-| C1.2 Signed audit | HMAC-SHA256 signatures on audit entries for tamper detection | `agent-governance-python/agent-mesh/src/agentmesh/governance/audit_backends.py:61-87` | ⚠️ Partial |
-| C1.2 Channel encryption | IATP (Inter-Agent Trust Protocol) provides encrypted inter-agent communication channels | `agent-governance-python/agent-os/modules/iatp/` | ⚠️ Partial |
-| C1.3 Data disposal | `retention_days` field in policy schema (default 90, minimum 1) | `policy-engine/spec/schema/manifest.schema.json:215-218` | ❌ Declaration only |
+| C1.1 Data access controls | RBAC with action-level permissions; scoped capabilities with delegation narrowing (child ≤ parent) | `agent-governance-python/agent-os/src/agent_os/integrations/rbac.py:88-92` | ✅ Covered |
+| C1.1 Egress controls | Domain-level egress filtering with first-match-wins and default-deny | `agent-governance-python/agent-os/src/agent_os/egress_policy.py:113-139` | ✅ Covered |
+| C1.1 Cryptographic identity | Ed25519 key pairs for agent identity; DID format `did:agentmesh:{agentId}:{fingerprint}` | `agent-governance-python/agent-mesh/src/agentmesh/trust/handshake.py` | ✅ Covered |
+| C1.1 Signed audit | HMAC-SHA256 signatures on audit entries for tamper detection | `agent-governance-python/agent-mesh/src/agentmesh/governance/audit_backends.py:61-87` | ⚠️ Partial |
+| C1.1 Channel encryption | IATP (Inter-Agent Trust Protocol) provides encrypted inter-agent communication channels | `agent-governance-python/agent-os/modules/iatp/` | ⚠️ Partial |
+| C1.2 Data disposal | `retention_days` field in policy schema (default 90, minimum 1) | `policy-engine/spec/schema/manifest.schema.json:215-218` | ❌ Declaration only |
 
 ```python
-# C1.2 in action: Egress Policy with Default-Deny
+# C1.1 in action: Egress Policy with Default-Deny
 from agent_os.egress_policy import EgressPolicy
 
 policy = EgressPolicy(default_action="deny")
@@ -315,13 +315,13 @@ assert policy.is_allowed("api.openai.com")              # Allowed
 
 ### Confidentiality Gaps
 
-- [ ] **HMAC uses symmetric keys** (C1.2): Any insider with the HMAC key can forge the entire audit chain. No external commitment (Merkle root anchoring to a timestamping service) or asymmetric signing prevents full chain rewrite.
+- [ ] **HMAC uses symmetric keys** (C1.1): Any insider with the HMAC key can forge the entire audit chain. No external commitment (Merkle root anchoring to a timestamping service) or asymmetric signing prevents full chain rewrite.
 - [ ] **No at-rest encryption** (C1.1): Audit logs, policy documents, and configuration files are stored in plaintext. No encryption for data at rest.
-- [ ] **No key rotation mechanism** (C1.2): No mechanism for rotating Ed25519 keys, HMAC secrets, or SPIFFE certificates on a schedule.
+- [ ] **No key rotation mechanism** (C1.1): No mechanism for rotating Ed25519 keys, HMAC secrets, or SPIFFE certificates on a schedule.
 - [ ] **Audit redaction is partial, not comprehensive** (C1.1): `mcp_gateway.py` now redacts credential-like secrets before persisted audit storage via `CredentialRedactor`, but broad PII minimization remains incomplete. Built-in PII detection still covers only SSN and credit card patterns on tool inputs, so non-credential PII can still flow into logs on some paths.
 - [ ] **Only 2 PII patterns** (C1.1): SSN and credit card number. No email, phone, IP address, JWT token, or other sensitive data patterns.
-- [ ] **`retention_days` not enforced** (C1.3): The schema field exists but no code preserves or deletes logs based on this value. A deployer can set `retention_days: 1` without validation error.
-- [ ] **No TLS enforcement** (C1.2): Network encryption deferred entirely to deployment configuration.
+- [ ] **`retention_days` not enforced** (C1.2): The schema field exists but no code preserves or deletes logs based on this value. A deployer can set `retention_days: 1` without validation error.
+- [ ] **No TLS enforcement** (C1.1): Network encryption deferred entirely to deployment configuration.
 
 ### Recommended Controls
 
@@ -386,20 +386,20 @@ All file paths referenced in this document, organized by package:
 ### Agent OS (`agent-governance-python/agent-os/`)
 | File | Evidence For |
 |------|-------------|
-| `policy-engine/sdk/python/agent_control_specification/_client.py` | CC5.1, PI1.1 — Policy evaluation engine |
-| `policy-engine/sdk/python/agent_control_specification/_types.py` | CC5.2, CC7.2 — manifest and verdict types |
-| `src/agent_os/integrations/base.py:689-1038` | CC5.2, CC6.1, PI1.1, PI1.3 — AgentControl, NativeAdapterRuntime, drift detection |
-| `src/agent_os/integrations/rbac.py:16-144` | CC6.1, C1.2 — RBAC roles, permissions, YAML serialization |
+| `policy-engine/sdk/python/agent_control_specification/_client.py` | CC5.1, PI1.2 — Policy evaluation engine |
+| `policy-engine/sdk/python/agent_control_specification/_types.py` | CC5.2, CC7.1 — manifest and verdict types |
+| `src/agent_os/integrations/base.py:689-1038` | CC5.2, CC6.1, PI1.2, PI1.3 — AgentControl, NativeAdapterRuntime, drift detection |
+| `src/agent_os/integrations/rbac.py:16-144` | CC6.1, C1.1 — RBAC roles, permissions, YAML serialization |
 | `src/agent_os/integrations/escalation.py:48-583` | CC7.4 — Escalation system, approval backends, quorum, fatigue detection |
 | `src/agent_os/audit_logger.py:19-136` | CC7.1 — GovernanceAuditLogger, pluggable backends |
 | `src/agent_os/mcp_gateway.py:34-42` | C1.1, P6 — PII pattern detection (SSN, credit card) |
-| `src/agent_os/mcp_security.py:272-741` | CC7.3 — MCP security scanner, rug-pull detection, typosquatting |
+| `src/agent_os/mcp_security.py:272-741` | CC7.1 — MCP security scanner, rug-pull detection, typosquatting |
 | `src/agent_os/prompt_injection.py:147-612` | CC6.8 — Prompt injection detection, canary tokens, base64 decoding |
 | `src/agent_os/secure_codegen.py:179-393` | PI1.3, C1.1 — Code security validation, secret detection |
-| `src/agent_os/supply_chain.py:72-79` | CC7.3 — Supply chain guard |
-| `src/agent_os/egress_policy.py:113-139` | C1.2, P6 — Egress filtering |
+| `src/agent_os/supply_chain.py:72-79` | CC7.1 — Supply chain guard |
+| `src/agent_os/egress_policy.py:113-139` | C1.1, P6 — Egress filtering |
 | `src/agent_os/rate_limiter.py:93-101` | A1.2 — Token-bucket rate limiting (unwired) |
-| `policies/policy_schema.json:215-218` | C1.3, P4 — retention_days field |
+| `policies/policy_schema.json:215-218` | C1.2, P4 — retention_days field |
 | `examples/finance-soc2/` | CC6.1, CC6.3, CC7.1, CC7.2, CC7.3, CC8.1 — Reference SOC 2 implementation |
 | `modules/control-plane/src/agent_control_plane/flight_recorder.py:33-79` | PI1.5 — Flight recorder (hash integrity defect) |
 
@@ -407,14 +407,14 @@ All file paths referenced in this document, organized by package:
 | File | Evidence For |
 |------|-------------|
 | `src/agentmesh/governance/audit.py:23-512` | PI1.5, CC7.1 — MerkleAuditChain, AuditLog, CloudEvents export |
-| `src/agentmesh/governance/audit_backends.py:31-87` | PI1.5, C1.2 — HMAC-SHA256 signed audit entries |
+| `src/agentmesh/governance/audit_backends.py:31-87` | PI1.5, C1.1 — HMAC-SHA256 signed audit entries |
 | `src/agentmesh/trust/handshake.py:158-456` | CC6.6 — Ed25519 challenge-response handshake |
 | `src/agentmesh/core/identity/ca.py:6-44` | CC6.6 — SPIFFE certificate authority |
 
 ### Agent Hypervisor (`agent-governance-python/agent-hypervisor/`)
 | File | Evidence For |
 |------|-------------|
-| `src/hypervisor/models.py:46-69` | CC6.7 — Execution rings (Ring 0–3) |
+| `src/hypervisor/models.py:46-69` | CC6.3 — Execution rings (Ring 0–3) |
 | `src/hypervisor/security/kill_switch.py:64-178` | CC7.4 — Kill switch with saga handoff |
 | `src/hypervisor/audit/delta.py:59-127` | PI1.5 — Delta audit engine with SHA-256 chain verification |
 | `src/hypervisor/rings/breach_detector.py:1-60` | CC9.1 — Ring breach detection |
@@ -422,7 +422,7 @@ All file paths referenced in this document, organized by package:
 ### Agent SRE (`agent-governance-python/agent-sre/`)
 | File | Evidence For |
 |------|-------------|
-| `src/agent_sre/cascade/circuit_breaker.py:22-90` | A1.2, CC9.2 — Circuit breakers |
+| `src/agent_sre/cascade/circuit_breaker.py:22-90` | A1.2, CC9.1 — Circuit breakers |
 | `src/agent_sre/slo/indicators.py:133-468` | A1.2, PI1.3 — SLIs (7 types), error budgets, burn rate alerts |
 | `src/agent_sre/chaos/engine.py:246` | A1.2 — Chaos testing framework |
 | `src/agent_sre/anomaly/rogue_detector.py:276-401` | CC9.1 — Rogue agent detection |
@@ -470,8 +470,8 @@ All gaps consolidated and rated by severity for remediation prioritization.
 |-----|----------|--------|----------|
 | **Detection modules unwired** | CC6.8 | 6 detection modules exist but none are integrated into enforcement lifecycle | `base.py` (multiple) |
 | **FlightRecorder hash gap** | PI1.5 | Hash covers INSERT-time state, not final verdict — tampering undetectable | `flight_recorder.py` |
-| **HMAC symmetric key risk** | C1.2 | Insider with the key can forge the entire audit chain | `audit_backends.py:61-87` |
-| **`retention_days` not enforced** | C1.3, P4 | Schema field exists but no runtime enforcement; default 90, minimum 1 | `policy_schema.json:215-218` |
+| **HMAC symmetric key risk** | C1.1 | Insider with the key can forge the entire audit chain | `audit_backends.py:61-87` |
+| **`retention_days` not enforced** | C1.2, P4 | Schema field exists but no runtime enforcement; default 90, minimum 1 | `policy_schema.json:215-218` |
 | **Only 2 PII patterns** | C1.1, P6 | Only SSN and credit card detected; no email, phone, IP, or other PII | `mcp_gateway.py:34-42` |
 
 ### Medium
@@ -485,7 +485,7 @@ All gaps consolidated and rated by severity for remediation prioritization.
 | **Python-only code validation** | PI1.3 | `CodeSecurityValidator` raises `ValueError` for non-Python languages | `secure_codegen.py:193` |
 | **Regex-only prompt injection** | CC6.8 | No semantic or multilingual detection; English-only patterns | `prompt_injection.py` |
 | **No at-rest encryption** | C1.1 | Audit logs and policy documents stored in plaintext | — |
-| **No key rotation** | C1.2 | No mechanism for rotating Ed25519 or HMAC credentials | — |
+| **No key rotation** | C1.1 | No mechanism for rotating Ed25519 or HMAC credentials | — |
 | **No privacy notice mechanism** | P1 | No feature delivers privacy notices to end users | — |
 | **No data minimization** | P3 | No positive control for limiting data collection to purpose | — |
 | **Organizational controls** | CC1–CC4 | Board oversight, personnel policies, risk governance are deployer obligations | — |
@@ -496,7 +496,7 @@ All gaps consolidated and rated by severity for remediation prioritization.
 
 | Framework | Document | Overlap with SOC 2 |
 |-----------|----------|-------------------|
-| [OWASP Agentic Top 10 (2026)](./owasp-agentic-top10-architecture.md) | `../../docs/compliance/owasp-agentic-top10-architecture.md` | CC6.8 (malicious software), CC7.3 (vulnerability management), CC9.1 (risk mitigation) |
+| [OWASP Agentic Top 10 (2026)](./owasp-agentic-top10-architecture.md) | `../../docs/compliance/owasp-agentic-top10-architecture.md` | CC6.8 (malicious software), CC7.1 (vulnerability management), CC9.1 (risk mitigation) |
 | [OWASP LLM Top 10 (2025)](owasp-llm-top10-mapping.md) | `docs/compliance/owasp-llm-top10-mapping.md` | CC6.8 (LLM01, LLM07), C1.1 (LLM06), PI1.3 (LLM02, LLM09) |
 | [EU AI Act (2024/1689)](eu-ai-act-checklist.md) | `docs/compliance/eu-ai-act-checklist.md` | CC7.1 (Art. 12 logging), CC7.4 (Art. 14 human oversight), PI1.5 (Art. 12 record-keeping) |
 | [NIST AI RMF](nist-ai-rmf-alignment.md) | `docs/compliance/nist-ai-rmf-alignment.md` | CC9.1 (Govern/Map functions), A1.2 (Measure function) |
