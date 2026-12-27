@@ -11,6 +11,7 @@ import os
 import re
 import warnings
 from pathlib import Path
+from types import FunctionType
 from urllib.parse import urlparse
 
 from agent_compliance.integrity import (
@@ -201,6 +202,43 @@ class TestHashHelpers:
         f_ac = ns2["f"]
 
         assert _hash_function_bytecode(f_ab) != _hash_function_bytecode(f_ac)
+
+    def test_hash_function_bytecode_is_path_independent(self):
+        """Regression: marshal.dumps embeds co_filename, so the same
+        function hashed differently depending on the install path. The
+        canonical serialization must exclude co_filename.
+        """
+
+        def sample_func(a, b=1):
+            return a + b
+
+        original = sample_func
+        relocated_code = original.__code__.replace(
+            co_filename="/a/different/install/root/src/agent_compliance/security/scanner.py"
+        )
+        relocated = FunctionType(relocated_code, original.__globals__, original.__name__)
+
+        assert original.__code__.co_filename != relocated.__code__.co_filename
+        assert _hash_function_bytecode(original) == _hash_function_bytecode(relocated)
+
+    def test_hash_function_bytecode_is_not_marshal_interning_sensitive(self):
+        """Regression: marshal.dumps emits interned-string FLAG_REF
+        references whose residency depends on import order / the shared
+        intern table. The canonical serialization must not use marshal
+        and must produce identical output for byte-identical code
+        objects built in separate processes-like namespaces.
+        """
+        source = "def f(name):\n    return name + 'stable'\n"
+        ns1: dict = {}
+        exec(source, ns1)
+        ns2: dict = {}
+        exec(source, ns2)
+
+        f1 = ns1["f"]
+        f2 = ns2["f"]
+
+        assert f1.__code__.co_code == f2.__code__.co_code
+        assert _hash_function_bytecode(f1) == _hash_function_bytecode(f2)
 
 
 class TestIntegrityVerifier:
