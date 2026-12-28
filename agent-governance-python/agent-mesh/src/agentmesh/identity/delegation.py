@@ -36,7 +36,7 @@ class UserContext(BaseModel):
 
     def is_valid(self) -> bool:
         """Check if the user context is still valid."""
-        if self.expires_at and datetime.now(timezone.utc) > self.expires_at:
+        if self.expires_at and datetime.now(timezone.utc) >= self.expires_at:
             return False
         return True
 
@@ -148,7 +148,7 @@ class DelegationLink(BaseModel):
 
     def is_valid(self) -> bool:
         """Check if this link is valid (expiration and capability narrowing only)."""
-        if self.expires_at and datetime.now(timezone.utc) > self.expires_at:
+        if self.expires_at and datetime.now(timezone.utc) >= self.expires_at:
             return False
 
         if not self.verify_capability_narrowing():
