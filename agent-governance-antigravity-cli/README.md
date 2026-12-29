@@ -99,3 +99,4 @@ The closest parity implementation is:
 3. Antigravity custom commands that instruct the model to call those MCP tools
 
 The bundled MCP server accepts `Content-Length` frames and newline-delimited JSON and always answers with newline-delimited JSON.
+Headers are limited to 8 KiB; JSON messages are limited to 5 MiB in UTF-8 bytes, including when a message arrives across multiple reads.

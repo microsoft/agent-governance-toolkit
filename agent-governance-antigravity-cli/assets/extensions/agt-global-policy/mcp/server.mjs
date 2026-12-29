@@ -19,6 +19,8 @@ const HEADER_LINE_PATTERN = /^[ \t]*(?:Content-Length|Content-Type):/i;
 // decoded just to decide which framing it uses.
 const HEADER_PROBE_BYTES = 256;
 const NEWLINE = 0x0a;
+const MAX_HEADER_BYTES = 8 * 1024;
+const MAX_FRAME_BYTES = 5 * 1024 * 1024;
 const extensionRoot = fileURLToPath(new URL("..", import.meta.url));
 
 const tools = [
@@ -62,6 +64,17 @@ async function drainInputBuffer() {
     if (startsWithHeaderLine(inputBuffer)) {
       const headerEnd = inputBuffer.indexOf(HEADER_SEPARATOR);
       if (headerEnd === -1) {
+        // A separator prefix may already follow a header exactly at the limit.
+        const separatorPrefix = [3, 2, 1].find((size) => inputBuffer.subarray(-size).equals(HEADER_SEPARATOR.subarray(0, size))) ?? 0;
+        if (inputBuffer.length - separatorPrefix > MAX_HEADER_BYTES) {
+          inputBuffer = Buffer.alloc(0);
+          writeError(null, -32700, "MCP header exceeds maximum size.");
+        }
+        return;
+      }
+      if (headerEnd > MAX_HEADER_BYTES) {
+        inputBuffer = Buffer.alloc(0);
+        writeError(null, -32700, "MCP header exceeds maximum size.");
         return;
       }
 
@@ -70,6 +83,12 @@ async function drainInputBuffer() {
       if (contentLength === null) {
         inputBuffer = Buffer.alloc(0);
         writeError(null, -32700, "Missing or invalid Content-Length header.");
+        return;
+      }
+
+      if (contentLength > MAX_FRAME_BYTES) {
+        inputBuffer = Buffer.alloc(0);
+        writeError(null, -32700, "JSON-RPC message exceeds maximum size.");
         return;
       }
 
@@ -87,7 +106,16 @@ async function drainInputBuffer() {
 
     const newlineIndex = inputBuffer.indexOf(NEWLINE);
     if (newlineIndex === -1) {
+      if (inputBuffer.length > MAX_FRAME_BYTES) {
+        inputBuffer = Buffer.alloc(0);
+        writeError(null, -32700, "JSON-RPC message exceeds maximum size.");
+      }
       return;
+    }
+    if (newlineIndex > MAX_FRAME_BYTES) {
+      inputBuffer = inputBuffer.subarray(newlineIndex + 1);
+      writeError(null, -32700, "JSON-RPC message exceeds maximum size.");
+      continue;
     }
 
     const line = inputBuffer.subarray(0, newlineIndex).toString("utf8").trim();
@@ -127,8 +155,12 @@ function getContentLength(headerText) {
     if (name?.toLowerCase() !== "content-length") {
       continue;
     }
-    const parsed = Number.parseInt(valueParts.join(":").trim(), 10);
-    return Number.isFinite(parsed) ? parsed : null;
+    const digits = /^[ \t]*([0-9]+)[ \t]*$/.exec(valueParts.join(":"));
+    if (digits === null) {
+      return null;
+    }
+    const parsed = Number(digits[1]);
+    return Number.isSafeInteger(parsed) ? parsed : null;
   }
   return null;
 }
