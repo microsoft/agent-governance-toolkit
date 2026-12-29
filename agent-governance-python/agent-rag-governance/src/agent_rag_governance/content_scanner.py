@@ -138,13 +138,44 @@ class ScanResult:
     pattern_matched: str | None = None
 
 
+SUPPORTED_CONTENT_POLICIES = ("block_injections", "block_pii")
+
+
+def validate_content_policies(active_policies: List[str]) -> List[str]:
+    """Return *active_policies* as a list, rejecting unsupported values.
+
+    A misspelled policy (e.g. ``"block-pi"``) must fail closed at
+    configuration time: silently ignoring it would disable the content
+    scanning the caller asked for while the policy still looks enabled.
+    A bare string is likewise rejected -- ``"block_pii" in "block_pii"``
+    only works by substring accident, and ``"block"`` would enable
+    nothing at all.
+    """
+    if isinstance(active_policies, (str, bytes)) or not isinstance(
+        active_policies, (list, tuple)
+    ):
+        raise TypeError(
+            "content_policies must be a list of policy names; got "
+            f"{type(active_policies).__name__}"
+        )
+    policies = list(active_policies)
+    unknown = [p for p in policies if p not in SUPPORTED_CONTENT_POLICIES]
+    if unknown:
+        raise ValueError(
+            f"unsupported content_policies {unknown!r}; supported values "
+            f"are {list(SUPPORTED_CONTENT_POLICIES)!r}"
+        )
+    return policies
+
+
 class ContentScanner:
     """Scans retrieved document chunks for PII and injection payloads.
 
     Args:
         active_policies: List of policy names to enforce. Supported values:
-            ``"block_injections"`` and ``"block_pii"``. Unknown values are
-            ignored.
+            ``"block_injections"`` and ``"block_pii"``. Unknown values
+            raise ``ValueError`` so a typo cannot silently disable
+            scanning.
 
     Example::
 
@@ -154,8 +185,9 @@ class ContentScanner:
     """
 
     def __init__(self, active_policies: List[str]) -> None:
-        self._check_injections = "block_injections" in active_policies
-        self._check_pii = "block_pii" in active_policies
+        policies = validate_content_policies(active_policies)
+        self._check_injections = "block_injections" in policies
+        self._check_pii = "block_pii" in policies
 
     def scan(self, chunks: List[str]) -> List[ScanResult]:
         """Scan a list of text chunks and return a result per chunk.
