@@ -313,3 +313,13 @@ class TestContextCuedSSN:
     def test_cued_bare_ssn_passes_without_pii_policy(self):
         result = ContentScanner(["block_injections"]).scan(["SSN: 745102386"])[0]
         assert result.blocked is False
+
+
+def test_unknown_policy_rejected_instead_of_ignored():
+    with pytest.raises(ValueError, match="unsupported content_policies"):
+        ContentScanner(["block-pi"])
+
+
+def test_bare_string_policy_rejected():
+    with pytest.raises(TypeError, match="must be a list"):
+        ContentScanner("block_pii")

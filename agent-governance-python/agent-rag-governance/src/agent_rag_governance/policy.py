@@ -7,6 +7,36 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from .content_scanner import validate_content_policies
+
+
+def _validate_collection_names(
+    field_name: str, collections: Optional[List[str]]
+) -> Optional[List[str]]:
+    """Return *collections* as a list, rejecting a bare string.
+
+    ``collection in "public_docs"`` is a substring test, so a caller who
+    passes ``allowed_collections="public_docs"`` instead of a list would
+    silently allow every substring of that name (``"public"``, ``"docs"``,
+    ...) through the access-control check.
+    """
+    if collections is None:
+        return None
+    if isinstance(collections, (str, bytes)) or not isinstance(
+        collections, (list, tuple)
+    ):
+        raise TypeError(
+            f"{field_name} must be a list of collection names; got "
+            f"{type(collections).__name__}"
+        )
+    names = list(collections)
+    non_strings = [name for name in names if not isinstance(name, str)]
+    if non_strings:
+        raise TypeError(
+            f"{field_name} entries must be strings; got {non_strings!r}"
+        )
+    return names
+
 
 @dataclass
 class RAGPolicy:
@@ -54,7 +84,17 @@ class RAGPolicy:
     audit_log_path: Optional[str] = None
 
     def __post_init__(self) -> None:
-        """Validate rate-limit configuration."""
+        """Validate policy configuration, failing closed on typos."""
+        self.allowed_collections = _validate_collection_names(
+            "allowed_collections", self.allowed_collections
+        )
+        self.denied_collections = (
+            _validate_collection_names(
+                "denied_collections", self.denied_collections
+            )
+            or []
+        )
+        self.content_policies = validate_content_policies(self.content_policies)
         if self.max_retrievals_per_minute < 0:
             # A negative limit is never met, so it would reject every
             # retrieval while looking like "no limit".
