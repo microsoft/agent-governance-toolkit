@@ -364,12 +364,44 @@ class RAGGovernor:
         self._audit_logger.emit(entry)
 
     @staticmethod
+    def _metadata_text(metadata: Any, _depth: int = 0) -> str:
+        """Flatten metadata keys/values into scannable text."""
+        if metadata is None or _depth > 5:
+            return ""
+        if isinstance(metadata, dict):
+            parts = []
+            for key, value in metadata.items():
+                parts.append(str(key))
+                parts.append(RAGGovernor._metadata_text(value, _depth + 1))
+            return "\n".join(part for part in parts if part)
+        if isinstance(metadata, (list, tuple, set)):
+            return "\n".join(
+                RAGGovernor._metadata_text(item, _depth + 1) for item in metadata
+            )
+        return str(metadata)
+
+    @staticmethod
     def _doc_text(doc: Any) -> str:
-        """Extract text from a document object."""
+        """Extract scannable text from a document object.
+
+        Metadata is included: the governed document object is returned to
+        the caller (and commonly rendered into the LLM context) with its
+        metadata intact, so PII or an injection payload carried only in
+        metadata would otherwise pass a ``block_pii`` /
+        ``block_injections`` policy unchecked.
+        """
         if isinstance(doc, str):
             return doc
         if hasattr(doc, "page_content"):
-            return str(doc.page_content)
-        if hasattr(doc, "text"):
-            return str(doc.text)
-        return str(doc)
+            text = str(doc.page_content)
+        elif hasattr(doc, "text"):
+            text = str(doc.text)
+        else:
+            text = str(doc)
+        metadata = getattr(doc, "metadata", None)
+        if metadata is None:
+            # LlamaIndex NodeWithScore wraps the node carrying metadata.
+            node = getattr(doc, "node", None)
+            metadata = getattr(node, "metadata", None) if node is not None else None
+        metadata_text = RAGGovernor._metadata_text(metadata)
+        return f"{text}\n{metadata_text}" if metadata_text else text
