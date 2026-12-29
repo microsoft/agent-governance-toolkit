@@ -316,6 +316,16 @@ class RAGGovernor:
             ".get_relevant_documents() method"
         )
 
+    def _scan_text(self, text: str) -> Any:
+        """Scan a single text (e.g. a synthesized answer) under the policy.
+
+        Returns the ``ScanResult``, or ``None`` when no content policies
+        are active.
+        """
+        if not self.policy.content_policies:
+            return None
+        return self._content_scanner.scan([text])[0]
+
     def _scan_chunks(self, docs: List[Any]) -> tuple[List[Any], int]:
         """Scan chunks and return (clean_docs, num_blocked)."""
         if not self.policy.content_policies:

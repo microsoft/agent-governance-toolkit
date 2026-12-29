@@ -45,7 +45,13 @@ from __future__ import annotations
 import logging
 from typing import Any, List
 
+from .exceptions import ContentScanError
 from .governor import RAGGovernor
+
+_WITHHELD_RESPONSE = (
+    "[Response withheld by RAG governance: the answer was derived from "
+    "or contained content blocked by the active content policies.]"
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,9 +136,11 @@ class GovernedQueryEngine:
         # Always rebuild so source_nodes reflects what passed governance,
         # not the raw engine output.
         response = adapter.last_response
-        if response is not None:
-            response = self._rebuild_response(response, clean_docs)
-        return response if response is not None else clean_docs
+        if response is None or isinstance(response, list):
+            # A bare list response is the node list itself; return the
+            # filtered list, never the raw engine output.
+            return clean_docs
+        return self._rebuild_response(response, clean_docs)
 
     def retrieve(self, query: str, **kwargs: Any) -> List[Any]:
         """Govern and execute a retrieve call.
@@ -160,19 +168,54 @@ class GovernedQueryEngine:
             kwargs=kwargs,
         )
 
-    @staticmethod
-    def _rebuild_response(response: Any, clean_nodes: List[Any]) -> Any:
-        """Rebuild response with only clean nodes after content scanning."""
+    def _rebuild_response(self, response: Any, clean_nodes: List[Any]) -> Any:
+        """Rebuild response with only clean nodes after content scanning.
+
+        Filtering ``source_nodes`` alone is not enough: the synthesized
+        answer in ``response.response`` was generated from the raw nodes,
+        so it can repeat blocked PII verbatim or paraphrase it. Withhold
+        the answer text whenever any source node was blocked or the
+        answer itself matches an active content policy. If the response
+        object cannot be updated, fail closed instead of returning the
+        ungoverned original.
+        """
+        blocked_nodes = 0
         if hasattr(response, "source_nodes"):
+            blocked_nodes = len(response.source_nodes) - len(clean_nodes)
             try:
                 response.source_nodes = clean_nodes
             except AttributeError:
-                # Response is immutable — return as-is with warning
+                if blocked_nodes > 0:
+                    raise ContentScanError(
+                        chunk_index=0,
+                        pattern_matched=(
+                            "blocked source nodes could not be removed "
+                            "from an immutable response"
+                        ),
+                        category="pii",
+                    ) from None
                 logger.warning(
                     "Could not update source_nodes on response of type %s "
-                    "after content scanning — returning original response",
+                    "after content scanning",
                     type(response).__name__,
                 )
+
+        answer = getattr(response, "response", None)
+        if isinstance(answer, str) and answer:
+            scan = self._governor._scan_text(answer)
+            answer_blocked = bool(scan and scan.blocked)
+            if blocked_nodes > 0 or answer_blocked:
+                try:
+                    response.response = _WITHHELD_RESPONSE
+                except AttributeError:
+                    raise ContentScanError(
+                        chunk_index=0,
+                        pattern_matched=(
+                            "blocked answer text could not be withheld "
+                            "from an immutable response"
+                        ),
+                        category=(scan.category if scan and scan.category else "pii"),
+                    ) from None
         return response
 
     # ── Blocked governance-bypassing methods ──────────────────────────
