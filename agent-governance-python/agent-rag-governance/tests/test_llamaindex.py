@@ -360,8 +360,8 @@ def test_audit_failure_does_not_crash_retrieval():
         governed.query("query")
 
 
-def test_immutable_response_source_nodes_not_modified():
-    """When response.source_nodes is immutable, return original response without crash."""
+def test_immutable_response_with_blocked_nodes_fails_closed():
+    """When blocked nodes cannot be removed, do not return the original."""
     class _ImmutableResponse:
         response = "immutable response"
 
@@ -380,9 +380,10 @@ def test_immutable_response_source_nodes_not_modified():
     governor = _make_governor(RAGPolicy(content_policies=["block_pii"]))
     governed = GovernedQueryEngine(_ImmutableEngine(), governor, collection="docs")
 
-    # Should not raise — returns original response when nodes can't be updated
-    response = governed.query("query")
-    assert response.response == "immutable response"
+    from agent_rag_governance import ContentScanError
+
+    with pytest.raises(ContentScanError):
+        governed.query("query")
 
 
 def test_invalid_collection_name_empty_string():
@@ -464,3 +465,53 @@ def test_non_bypass_attributes_still_forwarded():
     governed = GovernedQueryEngine(engine, governor, collection="docs")
     # Custom attributes should still be forwarded via __getattr__
     assert governed.custom_attr == "forwarded_value"
+
+
+def test_answer_text_withheld_when_source_node_blocked():
+    """The synthesized answer was generated from raw nodes, so filtering
+    source_nodes alone still leaked the blocked PII in response.response."""
+    class _AnswerEngine:
+        def query(self, query: str, **kwargs: Any) -> Any:
+            response = _FakeResponse([_FakeNode("Contact john@example.com")])
+            response.response = "The contact email is john@example.com"
+            return response
+
+    governor = _make_governor(RAGPolicy(content_policies=["block_pii"]))
+    governed = GovernedQueryEngine(_AnswerEngine(), governor, collection="docs")
+    response = governed.query("query")
+    assert len(response.source_nodes) == 0
+    assert "john@example.com" not in response.response
+
+
+def test_answer_text_scanned_even_without_source_nodes():
+    class _PlainEngine:
+        def query(self, query: str, **kwargs: Any) -> Any:
+            class _PlainResponse:
+                response = "Reach me at john@example.com"
+
+            return _PlainResponse()
+
+    governor = _make_governor(RAGPolicy(content_policies=["block_pii"]))
+    governed = GovernedQueryEngine(_PlainEngine(), governor, collection="docs")
+    response = governed.query("query")
+    assert "john@example.com" not in response.response
+
+
+def test_clean_answer_text_unchanged():
+    engine = _FakeQueryEngine([_FakeNode("Our return policy is 30 days")])
+    governor = _make_governor(RAGPolicy(content_policies=["block_pii"]))
+    governed = GovernedQueryEngine(engine, governor, collection="docs")
+    response = governed.query("query")
+    assert response.response == "fake response"
+    assert len(response.source_nodes) == 1
+
+
+def test_list_response_returns_filtered_nodes():
+    class _ListEngine:
+        def query(self, query: str, **kwargs: Any) -> Any:
+            return [_FakeNode("Contact john@example.com"), _FakeNode("clean")]
+
+    governor = _make_governor(RAGPolicy(content_policies=["block_pii"]))
+    governed = GovernedQueryEngine(_ListEngine(), governor, collection="docs")
+    result = governed.query("query")
+    assert [node.text for node in result] == ["clean"]
