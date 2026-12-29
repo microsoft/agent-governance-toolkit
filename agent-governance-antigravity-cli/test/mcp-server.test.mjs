@@ -369,6 +369,174 @@ test("bundled MCP server reads an LF-only Content-Length line as JSON", async ()
   });
 });
 
+for (const value of ["-5", "-999999", "+5", "12abc", "1e2", "5.0", "0x10", "5 5", "9007199254740992", "5\n", "\u00a05"]) {
+  test(`bundled MCP server rejects Content-Length ${JSON.stringify(value).replace("\u00a0", "\\u00a0")}`, async () => {
+    await withServer("agt-antigravity-mcp-invalid-length-", async (child) => {
+      const body = value === "-999999" ? "" : JSON.stringify({ jsonrpc: "2.0", id: 40, method: "ping" });
+      const prefix = value.includes("\n") ? "Content-Type: application/vscode-jsonrpc\r\n" : "";
+      await assertRejectedFrame(child, `${prefix}Content-Length: ${value}\r\n\r\n${body}`, "Missing or invalid Content-Length header.");
+    });
+  });
+}
+
+test("bundled MCP server rejects an empty Content-Length value", async () => {
+  await withServer("agt-antigravity-mcp-empty-length-", async (child) => {
+    await assertRejectedFrame(child, "Content-Length: \t\r\n\r\n", "Missing or invalid Content-Length header.");
+  });
+});
+
+test("bundled MCP server rejects an oversized declared length before its body arrives", async () => {
+  await withServer("agt-antigravity-mcp-large-length-", async (child) => {
+    await assertRejectedFrame(child, "Content-Length: 5242881\r\n\r\n", "JSON-RPC message exceeds maximum size.");
+  });
+});
+
+test("bundled MCP server rejects an oversized declared length and drops the request behind it", async () => {
+  await withServer("agt-antigravity-mcp-large-length-buffered-", async (child) => {
+    const next = { jsonrpc: "2.0", id: 42, method: "ping" };
+    await assertRejectedFrame(
+      child,
+      `Content-Length: 5242881\r\n\r\n${encodeMessage(next)}`,
+      "JSON-RPC message exceeds maximum size.",
+    );
+  });
+});
+
+for (const [title, header] of [
+  ["8209-byte header with 8193 digits", `Content-Length: ${"1".repeat(8193)}`],
+  ["8212-byte header with 8193 filler bytes after its first line", `Content-Length: 1\r\n${"x".repeat(8193)}`],
+  ["8193-byte header with two-byte characters after its first line", `Content-Length: 1\r\n${"é".repeat(4087)}`],
+]) {
+  test(`bundled MCP server rejects an unterminated ${title}`, async () => {
+    await withServer("agt-antigravity-mcp-large-header-", async (child) => {
+      await assertRejectedFrame(child, header, "MCP header exceeds maximum size.");
+    });
+  });
+}
+
+test("bundled MCP server rejects a complete 8193-byte header", async () => {
+  await withServer("agt-antigravity-mcp-complete-header-", async (child) => {
+    const header = "Content-Length: 1\r\nX-Note: ";
+    await assertRejectedFrame(child, `${header}${"é".repeat(4083)}\r\n\r\n0`, "MCP header exceeds maximum size.");
+  });
+});
+
+for (const [title, value] of [
+  ["a tab before", "\t"],
+  ["a space after", " "],
+  ["a tab after", "\t"],
+]) {
+  test(`bundled MCP server accepts a legacy frame with ${title} the Content-Length value`, async () => {
+    await withServer("agt-antigravity-mcp-length-whitespace-", async (child) => {
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 40, method: "ping" });
+      const length = title === "a tab before" ? `${value}${Buffer.byteLength(body)}` : `${Buffer.byteLength(body)}${value}`;
+      assert.deepEqual(await requestFrame(child, `Content-Length: ${length}\r\n\r\n${body}`), { jsonrpc: "2.0", id: 40, result: {} });
+    });
+  });
+}
+
+for (const split of [null, 0, 1, 2, 3]) {
+  const title = split === null ? "sent in one write with its body" : `with ${split} separator bytes in the first write`;
+  test(`bundled MCP server accepts an 8192-byte header ${title}`, async () => {
+    await withServer("agt-antigravity-mcp-header-boundary-", async (child) => {
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 40, method: "ping" });
+      const prefix = `Content-Length: ${Buffer.byteLength(body)}\r\nX-Note: `;
+      const frame = Buffer.from(`${prefix}${"x".repeat(8192 - Buffer.byteLength(prefix))}\r\n\r\n${body}`);
+      const chunks = split === null ? frame : [frame.subarray(0, 8192 + split), frame.subarray(8192 + split)];
+      await request(child, { jsonrpc: "2.0", id: 39, method: "ping" });
+      assert.deepEqual(await requestFrame(child, chunks), { jsonrpc: "2.0", id: 40, result: {} });
+    });
+  });
+}
+
+test("bundled MCP server accepts a legacy body of exactly 5242880 bytes", async () => {
+  await withServer("agt-antigravity-mcp-body-boundary-", async (child) => {
+    const payload = sizedPing(5 * 1024 * 1024);
+    assert.deepEqual(await requestFrame(child, encodeLegacyContentLengthFrame(payload)), { jsonrpc: "2.0", id: 40, result: {} });
+  });
+});
+
+for (const size of [128 * 1024, 5 * 1024 * 1024]) {
+  test(`bundled MCP server accepts a ${size}-byte JSON line`, async () => {
+    await withServer("agt-antigravity-mcp-line-boundary-", async (child) => {
+      assert.deepEqual(await request(child, sizedPing(size)), { jsonrpc: "2.0", id: 40, result: {} });
+    });
+  });
+}
+
+test("bundled MCP server rejects a 5242880-byte JSON line ended by CR LF and accepts a 5242879-byte one", async () => {
+  await withServer("agt-antigravity-mcp-crlf-boundary-", async (child) => {
+    // The limit counts the bytes before the LF, so the CR of a CR LF ending counts too.
+    const lineOf = (size) => `${JSON.stringify(sizedPing(size))}\r\n`;
+    assert.deepEqual(await requestFrame(child, lineOf(5 * 1024 * 1024 - 1)), { jsonrpc: "2.0", id: 40, result: {} });
+    await assertRejectedFrame(child, lineOf(5 * 1024 * 1024), "JSON-RPC message exceeds maximum size.");
+  });
+});
+
+test("bundled MCP server rejects an oversized JSON line completed by a later write and serves the next buffered request", async () => {
+  await withServer("agt-antigravity-mcp-large-line-", async (child) => {
+    const line = Buffer.from(encodeMessage(sizedPing(5 * 1024 * 1024 + 1)));
+    const next = { jsonrpc: "2.0", id: 42, method: "ping" };
+    await assertRejectedFrame(
+      child,
+      [line.subarray(0, line.length - 2), Buffer.concat([line.subarray(line.length - 2), Buffer.from(encodeMessage(next))])],
+      "JSON-RPC message exceeds maximum size.",
+      [{ jsonrpc: "2.0", id: 42, result: {} }],
+    );
+  });
+});
+
+for (const prefix of ["{", "["]) {
+  test(`bundled MCP server rejects an unterminated 5242881-byte JSON buffer starting with ${prefix}`, async () => {
+    await withServer("agt-antigravity-mcp-unterminated-", async (child) => {
+      await assertRejectedFrame(
+        child,
+        prefix + (prefix === "{" ? "é".repeat(2621440) : " ".repeat(5 * 1024 * 1024)),
+        "JSON-RPC message exceeds maximum size.",
+      );
+    });
+  });
+}
+
+for (const legacy of [false, true]) {
+  test(`bundled MCP server accepts a large ${legacy ? "legacy" : "newline-delimited"} message split across writes`, async () => {
+    await withServer("agt-antigravity-mcp-large-split-", async (child) => {
+      const payload = sizedPing(16 * 1024);
+      const frame = Buffer.from(legacy ? encodeLegacyContentLengthFrame(payload) : encodeMessage(payload));
+      assert.deepEqual(await requestFrame(child, [frame.subarray(0, 8193), frame.subarray(8193)]), { jsonrpc: "2.0", id: 40, result: {} });
+    });
+  });
+}
+
+test("bundled MCP server rejects trailing characters in Content-Length", async () => {
+  await withServer("mcp-invalid-length-suffix-", async (server) => {
+    await assertRejectedFrame(server, 'Content-Length: 40:3\r\n\r\n{"jsonrpc":"2.0","id":9,"method":"ping"}', "Missing or invalid Content-Length header.");
+  });
+});
+
+function sizedPing(size) {
+  const payload = { jsonrpc: "2.0", id: 40, method: "ping", params: { note: "é" } };
+  payload.params.note += "x".repeat(size - Buffer.byteLength(JSON.stringify(payload)));
+  return payload;
+}
+
+async function assertRejectedFrame(child, frame, message, bufferedReplies = []) {
+  await request(child, { jsonrpc: "2.0", id: 39, method: "ping" });
+  let output = "";
+  const onData = (chunk) => { output += chunk.toString("utf8"); };
+  child.stdout.on("data", onData);
+  try {
+    const error = { jsonrpc: "2.0", id: null, error: { code: -32700, message } };
+    assert.deepEqual(await requestFrame(child, frame), error);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const ping = { jsonrpc: "2.0", id: 41, result: {} };
+    assert.deepEqual(await request(child, { jsonrpc: "2.0", id: 41, method: "ping" }), ping);
+    assert.deepEqual(output.trim().split("\n").map((line) => JSON.parse(line)), [error, ...bufferedReplies, ping]);
+  } finally {
+    child.stdout.off("data", onData);
+  }
+}
+
 async function withServer(prefix, callback) {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const antigravityHome = join(root, ".antigravity");
