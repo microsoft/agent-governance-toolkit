@@ -273,18 +273,30 @@ class ScopeChain(BaseModel):
         """
         Verify the chain.
 
-        Always enforces scope narrowing and hash integrity.
+        Always enforces the section 15.4 invariants of
+        AGENTMESH-IDENTITY-TRUST-1.0: depth limit, depth consistency,
+        connectivity, hash integrity and scope narrowing.
         Signature checks are compatibility-mode, best-effort only.
         """
         if not self.links:
             return True, None
 
+        if len(self.links) > self.max_depth:
+            return False, (
+                f"Scope chain depth {len(self.links)} exceeds maximum allowed depth "
+                f"of {self.max_depth}"
+            )
+
         previous_hash = None
         previous_capabilities = self.root_capabilities
+        previous_child_did: Optional[str] = None
 
         for i, link in enumerate(self.links):
             if link.depth != i:
                 return False, f"Invalid depth at link {i}"
+
+            if previous_child_did is not None and link.parent_did != previous_child_did:
+                return False, f"Link {i} does not connect to chain"
 
             if link.previous_link_hash != previous_hash:
                 return False, f"Hash chain broken at link {i}"
@@ -305,6 +317,7 @@ class ScopeChain(BaseModel):
 
             previous_hash = link.link_hash
             previous_capabilities = link.delegated_capabilities
+            previous_child_did = link.child_did
 
         return True, None
 
