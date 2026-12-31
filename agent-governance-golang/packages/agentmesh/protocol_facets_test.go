@@ -259,6 +259,39 @@ func TestSQL_StripsQuoting(t *testing.T) {
 	}
 }
 
+func TestSQL_UnknownVerbReturnsEmptyFacets(t *testing.T) {
+	cases := []string{
+		"FROBNICATE FROM users",
+		"WITH x AS (SELECT 1 FROM users) FROBNICATE x",
+		"WITH x AS (SELECT 1 FROM users) (FROBNICATE x)",
+		"WITH x(a) AS (SELECT 1 FROM users) FROBNICATE x",
+	}
+	for _, q := range cases {
+		f := sql(q)
+		if f["verb"] != "UNKNOWN" || f["target"] != "" || f["tables"] != "" || f["functions"] != "" {
+			t.Errorf("%s: expected empty UNKNOWN facets, got %+v", q, f)
+		}
+	}
+}
+
+func TestSQL_CTEWithSelectParenForms(t *testing.T) {
+	cases := []struct {
+		q      string
+		target string
+	}{
+		{"WITH x AS (SELECT 1) SELECT(1) FROM x", "x"},
+		{"WITH x AS (SELECT 1) (SELECT 1 FROM x)", "x"},
+		{"WITH x AS (SELECT 1) ((SELECT 1 FROM x))", "x"},
+		{"WITH x AS (SELECT 1), y AS (SELECT 2) (SELECT 1 FROM y)", "y"},
+	}
+	for _, c := range cases {
+		f := sql(c.q)
+		if f["verb"] != "SELECT" || f["target"] != c.target {
+			t.Errorf("%s: got %+v, want verb=SELECT target=%s", c.q, f, c.target)
+		}
+	}
+}
+
 // ── K8s ──────────────────────────────────────────────────────────────────────
 
 func k8s(method, path string) map[string]any {

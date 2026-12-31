@@ -190,10 +190,10 @@ var sqlFunctionDenylist = map[string]struct{}{
 const identPart = `(?:[A-Za-z_][A-Za-z0-9_]*|"[^"]+"|` + "`[^`]+`" + `|\[[^\]]+\])`
 
 var (
-	identPattern  = `(` + identPart + `(?:\.` + identPart + `)*)`
-	sqlFirstWord  = regexp.MustCompile(`^\s*([A-Za-z]+)`)
-	funcCallRe    = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
-	reCache       sync.Map // pattern string -> *regexp.Regexp
+	identPattern = `(` + identPart + `(?:\.` + identPart + `)*)`
+	sqlFirstWord = regexp.MustCompile(`^\s*([A-Za-z]+)`)
+	funcCallRe   = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	reCache      sync.Map // pattern string -> *regexp.Regexp
 )
 
 func reCompile(pat string) *regexp.Regexp {
@@ -250,6 +250,10 @@ func ExtractSQLFacets(sub map[string]any) map[string]any {
 		verb = surface
 	} else {
 		verb = "UNKNOWN"
+	}
+
+	if verb == "UNKNOWN" {
+		return unknownSQL()
 	}
 
 	tables := extractTables(query, verb)
@@ -361,12 +365,29 @@ func splitSQLStatements(sql string) []string {
 }
 
 // detectCTEInnerVerb finds the first DML keyword at top-level paren depth in
-// a WITH-prefixed query. Falls back to SELECT.
+// a WITH-prefixed query (including `SELECT(...)` and a parenthesized main
+// query like `WITH x AS (SELECT 1) (SELECT 1 FROM x)`). Returns UNKNOWN if no
+// recognized DML verb is found.
 func detectCTEInnerVerb(query string) string {
+	checkToken := func(tok string, sawWith *bool) string {
+		up := strings.ToUpper(tok)
+		if !*sawWith && up == "WITH" {
+			*sawWith = true
+			return ""
+		}
+		switch up {
+		case "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE":
+			return up
+		}
+		return ""
+	}
+
 	depth := 0
 	var quote rune
 	var token strings.Builder
 	sawWith := false
+	lastTopLevelWasCloseParen := false
+	checkingMainParen := false
 	// Iterate over runes (not bytes) so multi-byte UTF-8 sequences in
 	// identifiers or string literals can't be misinterpreted mid-rune.
 	runes := []rune(query)
@@ -387,38 +408,46 @@ func detectCTEInnerVerb(query string) string {
 			quote = c
 			continue
 		}
-		if c == '(' {
-			depth++
-			token.Reset()
-			continue
-		}
-		if c == ')' {
-			if depth > 0 {
-				depth--
-			}
-			token.Reset()
-			continue
-		}
 		if unicode.IsLetter(c) || c == '_' {
 			token.WriteRune(c)
 			continue
 		}
 		if token.Len() > 0 {
 			if depth == 0 {
-				up := strings.ToUpper(token.String())
-				if !sawWith && up == "WITH" {
-					sawWith = true
-				} else {
-					switch up {
-					case "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE":
-						return up
-					}
+				if verb := checkToken(token.String(), &sawWith); verb != "" {
+					return verb
 				}
+				lastTopLevelWasCloseParen = false
+			} else if checkingMainParen {
+				if verb := checkToken(token.String(), &sawWith); verb != "" {
+					return verb
+				}
+				checkingMainParen = false
 			}
 			token.Reset()
 		}
+		if c == '(' {
+			if depth == 0 && sawWith && lastTopLevelWasCloseParen {
+				checkingMainParen = true
+			}
+			depth++
+			continue
+		}
+		if c == ')' {
+			if depth > 0 {
+				depth--
+				if depth == 0 {
+					lastTopLevelWasCloseParen = true
+				}
+			}
+			checkingMainParen = false
+			continue
+		}
+		if depth == 0 && !unicode.IsSpace(c) {
+			lastTopLevelWasCloseParen = false
+		}
 	}
-	return "SELECT"
+	return "UNKNOWN"
 }
 
 func extractTables(query string, verb string) []string {

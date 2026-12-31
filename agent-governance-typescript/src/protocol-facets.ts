@@ -233,8 +233,9 @@ function splitSqlStatements(sql: string): string[] {
 /**
  * For a CTE-prefixed query (`WITH ... AS (...) <verb> ...`), find the first
  * DML keyword that appears at top-level paren depth (i.e. not inside a CTE
- * body or subquery). Falls back to SELECT because every CTE must terminate
- * in one of SELECT/INSERT/UPDATE/DELETE/MERGE.
+ * body or subquery), including `SELECT(...)` and a parenthesized main query
+ * such as `WITH x AS (SELECT 1) (SELECT 1 FROM x)`. Returns `'UNKNOWN'` if no
+ * recognized DML keyword is found.
  */
 function detectCteInnerVerb(query: string): string {
   const candidates = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE']);
@@ -242,6 +243,17 @@ function detectCteInnerVerb(query: string): string {
   let quote: '' | "'" | '"' | '`' = '';
   let token = '';
   let sawFirstWord = false;
+  let lastTopLevelWasCloseParen = false;
+  let checkingMainParen = false;
+  const checkToken = (tok: string): string | null => {
+    const up = tok.toUpperCase();
+    // Skip the leading WITH itself.
+    if (!sawFirstWord && up === 'WITH') {
+      sawFirstWord = true;
+      return null;
+    }
+    return candidates.has(up) ? up : null;
+  };
   for (let i = 0; i <= query.length; i++) {
     const ch = i < query.length ? query[i] : ' ';
     if (quote) {
@@ -258,34 +270,44 @@ function detectCteInnerVerb(query: string): string {
       quote = ch as '"' | "'" | '`';
       continue;
     }
-    if (ch === '(') {
-      depth++;
-      token = '';
-      continue;
-    }
-    if (ch === ')') {
-      depth = Math.max(0, depth - 1);
-      token = '';
-      continue;
-    }
     if (/[A-Za-z_]/.test(ch)) {
       token += ch;
       continue;
     }
     if (token) {
       if (depth === 0) {
-        const up = token.toUpperCase();
-        // Skip the leading WITH itself.
-        if (!sawFirstWord && up === 'WITH') {
-          sawFirstWord = true;
-        } else if (candidates.has(up)) {
-          return up;
-        }
+        const verb = checkToken(token);
+        if (verb) return verb;
+        lastTopLevelWasCloseParen = false;
+      } else if (checkingMainParen) {
+        const verb = checkToken(token);
+        if (verb) return verb;
+        checkingMainParen = false;
       }
       token = '';
     }
+    if (ch === '(') {
+      if (depth === 0 && sawFirstWord && lastTopLevelWasCloseParen) {
+        checkingMainParen = true;
+      }
+      depth++;
+      continue;
+    }
+    if (ch === ')') {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0) {
+          lastTopLevelWasCloseParen = true;
+        }
+      }
+      checkingMainParen = false;
+      continue;
+    }
+    if (depth === 0 && !/\s/.test(ch)) {
+      lastTopLevelWasCloseParen = false;
+    }
   }
-  return 'SELECT';
+  return 'UNKNOWN';
 }
 
 /**

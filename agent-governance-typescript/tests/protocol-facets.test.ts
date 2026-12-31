@@ -212,6 +212,34 @@ describe('extractSqlFacets', () => {
     expect(f.verb).toBe('SELECT');
   });
 
+  it('returns all-empty UNKNOWN facets for CTE with unknown terminating verb', () => {
+    for (const query of [
+      'WITH x AS (SELECT 1 FROM users) FROBNICATE x',
+      'WITH x AS (SELECT 1 FROM users) (FROBNICATE x)',
+      'WITH x(a) AS (SELECT 1 FROM users) FROBNICATE x',
+    ]) {
+      expect(extractSqlFacets({ query })).toEqual({
+        verb: 'UNKNOWN',
+        target: '',
+        tables: '',
+        functions: '',
+      });
+    }
+  });
+
+  it('classifies SELECT( and parenthesized SELECT after a CTE as SELECT', () => {
+    for (const [query, target] of [
+      ['WITH x AS (SELECT 1) SELECT(1) FROM x', 'x'],
+      ['WITH x AS (SELECT 1) (SELECT 1 FROM x)', 'x'],
+      ['WITH x AS (SELECT 1) ((SELECT 1 FROM x))', 'x'],
+      ['WITH x AS (SELECT 1), y AS (SELECT 2) (SELECT 1 FROM y)', 'y'],
+    ] as const) {
+      const f = extractSqlFacets({ query });
+      expect(f.verb).toBe('SELECT');
+      expect(f.target).toBe(target);
+    }
+  });
+
   it('INSERT INTO target SELECT FROM src → target is written object', () => {
     const f = extractSqlFacets({
       query: 'INSERT INTO protected SELECT * FROM source',
