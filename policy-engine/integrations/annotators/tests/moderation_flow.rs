@@ -247,36 +247,46 @@ fn realistic_support_moderation_can_deny_and_escalate_from_annotations() {
 
 #[test]
 fn bundled_aacs_failures_fail_closed_with_diagnostics() {
+    struct FailureCase<'a> {
+        response: Result<TransportResponse, String>,
+        expected: &'a [&'a str],
+        forbidden: &'a [&'a str],
+    }
+
     let cases = [
-        (
-            Err("HTTP request failed: timed out".to_string()),
-            "timed out",
-        ),
-        (
-            Ok(TransportResponse {
+        FailureCase {
+            response: Err("HTTP request failed: timed out".to_string()),
+            expected: &["timed out"],
+            forbidden: &[],
+        },
+        FailureCase {
+            response: Ok(TransportResponse {
                 status: 429,
                 body: "rate limited by content safety".to_string(),
             }),
-            "rate limited",
-        ),
-        (
-            Ok(TransportResponse {
+            expected: &["aacs HTTP 429", "30 byte body", "sha256 "],
+            forbidden: &["rate limited", "content safety"],
+        },
+        FailureCase {
+            response: Ok(TransportResponse {
                 status: 200,
                 body: "not-json".to_string(),
             }),
-            "JSON parse failed",
-        ),
-        (
-            Ok(TransportResponse {
+            expected: &["JSON parse failed"],
+            forbidden: &[],
+        },
+        FailureCase {
+            response: Ok(TransportResponse {
                 status: 200,
                 body: String::new(),
             }),
-            "JSON parse failed",
-        ),
+            expected: &["JSON parse failed"],
+            forbidden: &[],
+        },
     ];
-    for (response, expected) in cases {
+    for case in cases {
         std::env::set_var("ACS_AACS_FLOW_TEST_KEY", "test-key");
-        let transport = StubHttpTransport::with_responses([response]);
+        let transport = StubHttpTransport::with_responses([case.response]);
         let annotator = invocation(&[
             ("type", json!("classifier")),
             ("provider", json!("aacs")),
@@ -294,10 +304,19 @@ fn bundled_aacs_failures_fail_closed_with_diagnostics() {
             .expect_err("classifier failure should fail closed");
 
         assert_eq!(error.reason(), "runtime_error:annotation_failed");
-        assert!(
-            error.to_string().contains(expected),
-            "expected {expected} in {error}"
-        );
+        let rendered = error.to_string();
+        for expected in case.expected {
+            assert!(
+                rendered.contains(expected),
+                "expected {expected} in {rendered}"
+            );
+        }
+        for forbidden in case.forbidden {
+            assert!(
+                !rendered.contains(forbidden),
+                "error must not echo {forbidden} in {rendered}"
+            );
+        }
     }
 }
 

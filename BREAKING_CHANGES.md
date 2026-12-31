@@ -5,6 +5,61 @@ entries appear first.
 
 ---
 
+## `agent-control-spec` 0.4.0-beta.2 and `agent-hooks-sdk` 0.1.0-beta.3 behavioral updates
+
+**Date:** 2026-12-31 (agent-control-spec 0.4.0-beta.2, agent-hooks-sdk 0.1.0-beta.3)
+
+Upgrading the pinned Rust engine from `0.4.0-alpha.4` to `0.4.0-beta.2` and
+`agent-hooks-sdk` from `0.1.0-alpha.5` to `0.1.0-beta.3` preserves all AGT
+host SDK signatures, but tightens several runtime validation and security rules:
+
+- **Unknown policy-output members fail closed.** Raw policy output carrying
+  unknown root, warning, or transform keys now fails closed with
+  `runtime_error:policy_output_invalid` instead of silently dropping extra keys.
+- **`$policy_target` transform paths fail closed in the engine.** Policies must
+  root `transform.path` at `$target`; `$policy_target` now returns
+  `runtime_error:transform_invalid`.
+- **Annotator HTTP error bodies are redacted and redirects are refused.** Non-2xx
+  responses from bundled annotators report status, canonical reason, byte size,
+  and a SHA-256 digest prefix instead of echoing the raw response body into
+  `verdict.message`, control characters are stripped and annotation failure
+  details are truncated at 256 bytes, and 3xx responses fail closed instead of
+  following redirects.
+- **Stricter `extends` merging and fetched manifests.** Fetched manifests
+  (including manifests loaded through `from_url`) may not declare `tools`, and
+  intervention points named in multiple `extends` documents must carry identical
+  `policy_target`, `policy_target_kind`, `tool_name_from`, and `policy` fields.
+- **Cedar principal resolution, conflict guard, and caching.** The bundled Cedar
+  dispatcher now accepts wire-shaped snapshots carrying top-level `agent.id`
+  (falling back to `envelope.agent.id`), and AGT's host policy router fails
+  closed with `runtime_error:policy_invocation_failed` if both are present and
+  differ so hook bodies cannot override the host-owned envelope identity.
+  `EngineRoutingPolicyDispatcher` forwards `PolicyDispatcher::warm`, so callers
+  using `ActivatedPolicy` fail on malformed Cedar policies at activation;
+  `AgentControl` builds a plain `Runtime` and continues to parse Cedar
+  policy/entities/schema files on the first decision, caching them until the
+  control is rebuilt.
+- **Opt-in in-process Rego and direct `agent-hooks-sdk` callers.** Enabling the
+  opt-in `rego` feature now shadows `time.now_ns`, `rand.intn`, `uuid.rfc4122`,
+  and `opa.runtime` (default OPA CLI evaluation is unaffected). Direct callers
+  of `agent-hooks-sdk` wire verdict parsing get strict rejection of unknown
+  members, duplicate JSON keys, and excessive nesting
+  (`host_error:verdict_invalid`), and direct callers of upstream
+  `wire::telemetry_event_json` now receive wire names (`pre_tool_call`,
+  `evaluate_only`).
+
+**How to update:** rewrite any custom policy outputting `$policy_target`
+transform paths to `$target`, remove extra non-schema keys from raw policy
+outputs, stop matching raw HTTP response body text or long detail strings in
+`annotation_failed` diagnostics, move `tools` declarations out of fetched
+manifests (for `from_url`, use a local root manifest that `extends` the URL via
+`from_path`), restate identical intervention-point definitions across `extends`
+overlays, send matching `agent.id` (or omit `agent.id` from startup metadata)
+when evaluating Cedar with an AGT envelope, and rebuild `AgentControl` when
+updating Cedar entity or schema files on disk.
+
+---
+
 ## `AgentControl::new(runtime)` is removed; `with_telemetry` returns `Result`
 
 **Date:** 2026-10-23 (agent_control_specification 0.4.0-beta.1, #3941)

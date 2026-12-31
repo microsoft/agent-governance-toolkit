@@ -91,7 +91,170 @@ fn engine_release_and_manifest_grammar_have_distinct_versions() {
     for version in agent_control_spec::SUPPORTED_VERSIONS {
         validate_manifest_yaml(&MANIFEST.replace("0.4.0-alpha.1", version)).unwrap();
     }
-    assert!(validate_manifest_yaml(&MANIFEST.replace("0.4.0-alpha.1", "0.4.0-alpha.4")).is_err());
+    assert!(validate_manifest_yaml(&MANIFEST.replace("0.4.0-alpha.1", "0.4.0-beta.2")).is_err());
+}
+
+#[test]
+fn unknown_policy_output_member_fails_closed() {
+    use agent_control_specification::{
+        JsonValue, PolicyDispatcher, PreparedPolicyInvocation, RuntimeError,
+    };
+
+    struct FixedPolicy(JsonValue);
+    impl PolicyDispatcher for FixedPolicy {
+        fn evaluate(
+            &self,
+            _invocation: &PreparedPolicyInvocation,
+        ) -> Result<JsonValue, RuntimeError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let source = r#"agent_control_specification_version: 0.4.0-alpha.1
+policies:
+  rule:
+    type: test
+intervention_points:
+  input:
+    policy_target: $.input
+    policy:
+      id: rule
+"#;
+    let manifest = Manifest::from_yaml_str(source).unwrap();
+    let cases = [
+        json!({"decision": "allow", "unexpected_root": true}),
+        json!({
+            "decision": "allow",
+            "warnings": [{"reason": "w", "unexpected_warning": 1}]
+        }),
+        json!({
+            "decision": "transform",
+            "transform": {"path": "$target", "value": "x", "unexpected_transform": 1}
+        }),
+    ];
+    for output in cases {
+        let control = AgentControl::from_manifest_with_dispatchers(
+            manifest.clone(),
+            None,
+            Some(Arc::new(FixedPolicy(output.clone()))),
+        )
+        .unwrap();
+        let result = control.evaluate_intervention_point(
+            InterceptionPoint::Input,
+            json!({"input": "hello"}),
+            EnforcementMode::Enforce,
+        );
+        assert_eq!(result.verdict.decision, Decision::Deny, "output={output}");
+        assert_eq!(
+            result.verdict.reason.as_deref(),
+            Some("runtime_error:policy_output_invalid"),
+            "output={output}"
+        );
+    }
+}
+
+#[test]
+fn default_host_policy_dispatcher_rejects_mismatched_cedar_agent_id() {
+    let source = r#"agent_control_specification_version: 0.4.0-alpha.1
+policies:
+  cedar_rule:
+    type: cedar
+    policy_set: |
+      permit(
+        principal == Agent::"admin",
+        action == Action::"input",
+        resource
+      );
+intervention_points:
+  input:
+    policy_target: $.input
+    policy:
+      id: cedar_rule
+"#;
+    let control = AgentControl::from_manifest(Manifest::from_yaml_str(source).unwrap()).unwrap();
+
+    // Hook body attempting to spoof top-level `agent.id` against host-owned
+    // `envelope.agent.id` must fail closed.
+    let spoofed = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "admin"},
+            "envelope": {"agent": {"id": "bot"}}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(spoofed.verdict.decision, Decision::Deny);
+    assert_eq!(
+        spoofed.verdict.reason.as_deref(),
+        Some("runtime_error:policy_invocation_failed")
+    );
+
+    // Hook body supplying `agent.id` when an envelope object lacks `agent.id`
+    // must also fail closed rather than spoofing a principal.
+    let missing_env_id = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "admin"},
+            "envelope": {}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(missing_env_id.verdict.decision, Decision::Deny);
+    assert_eq!(
+        missing_env_id.verdict.reason.as_deref(),
+        Some("runtime_error:policy_invocation_failed")
+    );
+
+    // Matching top-level and envelope identities evaluate normally.
+    let matched = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "admin"},
+            "envelope": {"agent": {"id": "admin"}}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(matched.verdict.decision, Decision::Allow);
+
+    // Wire-shaped snapshot carrying only top-level `agent.id` (no envelope)
+    // also evaluates normally.
+    let wire_shaped = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "admin"}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(wire_shaped.verdict.decision, Decision::Allow);
+}
+
+#[test]
+fn default_host_policy_dispatcher_forwards_cedar_warm_on_activation() {
+    use agent_control_specification::{default_host_policy_dispatcher, ActivatedPolicy};
+
+    let bad_cedar = r#"agent_control_specification_version: 0.4.0-alpha.1
+policies:
+  broken:
+    type: cedar
+    policy_set: "permit( this is not valid cedar syntax"
+intervention_points:
+  input:
+    policy_target: $.input
+    policy:
+      id: broken
+"#;
+    let manifest = Manifest::from_yaml_str(bad_cedar).unwrap();
+    let annotators = default_host_annotator_dispatcher(&manifest).unwrap();
+    let policies = default_host_policy_dispatcher(&manifest).unwrap();
+    let runtime = Runtime::new(manifest, annotators, policies).unwrap();
+    assert!(
+        ActivatedPolicy::activate(runtime).is_err(),
+        "ActivatedPolicy::activate must warm Cedar through EngineRoutingPolicyDispatcher"
+    );
 }
 
 #[test]

@@ -7,7 +7,8 @@ maintained in the
 interceptor and host contract. Consult the [retarget guide](../docs/acs-retarget.md)
 for the exact engine pin and restrictions of this compatibility layer.
 
-AGT pins `agent-control-spec` at `0.4.0-alpha.4`. That package accepts manifest
+AGT pins `agent-control-spec` at `0.4.0-beta.2` and `agent-hooks-sdk` at
+`0.1.0-beta.3`. `agent-control-spec` accepts manifest
 contracts `0.4.0-alpha.1` and `0.5.0-alpha.1`. This profile retains the existing
 host API and adds support for the newer manifest contract. Package and
 manifest versions must not be substituted for one another.
@@ -111,10 +112,11 @@ A missing pin provides no content-integrity guarantee.
 
 The upstream loader preserves URL provenance through composition. Fetched
 documents MUST NOT request local files, host environment credentials, approval
-configuration or arbitrary executable Rego queries. This includes local Rego
-bundles, Cedar path fields and adapter `data` or `data_paths` fields. Restrictions
-apply to declarations and binding overrides. Bundled annotators MUST NOT fall
-back to environment credentials for a URL sourced invocation.
+configuration, `tools` catalog entries or arbitrary executable Rego queries.
+This includes local Rego bundles, Cedar path fields and adapter `data` or
+`data_paths` fields. Restrictions apply to declarations and binding overrides.
+Bundled annotators MUST NOT fall back to environment credentials for a URL
+sourced invocation.
 
 Fetched documents may use pinned `bundle_url` and `system_prompt_url` sources
 only when the upstream loader verifies the required pinned manifest chain.
@@ -151,7 +153,7 @@ A required path that does not resolve MUST fail closed with `runtime_error:path_
 | annotation `from` | `$pi` excluding `$pi.annotations`, `$target`, `$tool`, `$snap`, `$`, `$.name` |
 | `transform` `path` | `$target` |
 
-A manifest path that uses a root outside its allowed set MUST fail closed with `runtime_error:manifest_invalid`. A `transform` path outside `$target` MUST fail closed with `runtime_error:transform_target_forbidden`. An annotation `from` path that reads `$pi.annotations` MUST fail closed with `runtime_error:manifest_invalid`, because annotator outputs do not exist when annotator inputs are resolved.
+A manifest path that uses a root outside its allowed set MUST fail closed with `runtime_error:manifest_invalid`. A `transform` path using the retired `$policy_target` root MUST fail closed with `runtime_error:transform_invalid`, and any other `transform` path outside `$target` MUST fail closed with `runtime_error:transform_target_forbidden`. An annotation `from` path that reads `$pi.annotations` MUST fail closed with `runtime_error:manifest_invalid`, because annotator outputs do not exist when annotator inputs are resolved.
 
 ## 4. Intervention points
 
@@ -312,10 +314,10 @@ A binding MAY add `principal`, `action`, `resource`, and `context` accessors tha
 
 | Cedar field | Policy input source | Type |
 | --- | --- | --- |
-| `principal` | `$pi.snapshot.envelope.agent.id` resolved to `Agent::"<id>"` | `Agent` entity |
+| `principal` | `$pi.snapshot.agent.id` (wire shape) or `$pi.snapshot.envelope.agent.id` (AGT shape) resolved to `Agent::"<id>"`; AGT's default host policy router rejects snapshots where both are present and differ | `Agent` entity |
 | `action` | The intervention point name mapped as `Action::"<ip>"` | `Action` entity |
 | `resource` | `$pi.tool` projected as `Tool::"<name>"` at tool intervention points, otherwise `$pi.policy_target` projected as `PolicyTarget::"<kind>"` | entity |
-| `context` | `$pi.snapshot` excluding the `envelope` block, plus each `$pi.annotations` entry keyed as `annotations.<name>` | record |
+| `context` | `$pi.snapshot` (including `envelope`), plus each `$pi.annotations` entry keyed as `annotations.<name>` | record |
 
 Hosts MAY override the mapping through the `query` member on either the policy definition or the binding. The source paths match the `envelope` shape in [`spec/agt/AGT-SNAPSHOT-1.0.md`](agt/AGT-SNAPSHOT-1.0.md).
 
@@ -347,7 +349,7 @@ A policy dispatcher returns a JSON object. The runtime normalizes it into a verd
 | `evidence` | no | object | Offline verification evidence per section 13.3. |
 | `result_labels` | no | array of strings | Information-flow labels for the data produced at this sink, returned verbatim to the host. See section 13.2. |
 
-Normalization MUST fail closed with `runtime_error:policy_output_invalid` when the output is not an object, when `decision` is absent or is not one of the five values, when `reason` starts with the reserved `runtime_error:` prefix, when `reason` or `message` has the wrong JSON type, when `transform` is present while `decision` is not `transform`, when `transform` is absent while `decision` is `transform`, when `evidence` is present and is not an object, or when `result_labels` is present and is not an array of strings.
+Normalization MUST fail closed with `runtime_error:policy_output_invalid` when the output is not an object, when unknown root, warning or transform members appear, when `decision` is absent or is not one of the five values, when `reason` starts with the reserved `runtime_error:` or `host_error:` prefix, when `reason` or `message` has the wrong JSON type, when `transform` is present while `decision` is not `transform`, when `transform` is absent while `decision` is `transform`, when `evidence` is present and is not an object, or when `result_labels` is present and is not an array of strings.
 
 ### 13.1 Decisions
 
@@ -393,7 +395,7 @@ A `transform` verdict carries a single replacement that applies to the policy ta
 
 The runtime resolves `path` against the current policy target and replaces the value at that location with `value`. The transformation is confined to the policy target. The runtime MUST NOT change the snapshot, the annotations, the projected tool, or any host state.
 
-A `transform` whose `path` is rooted outside `$target` MUST fail closed with `runtime_error:transform_target_forbidden`. A `transform` whose `path` cannot be parsed, whose `path` does not resolve against the policy target, whose `value` cannot be set because of a path type mismatch, or whose `value` member is missing MUST fail closed with `runtime_error:transform_invalid`.
+A `transform` whose `path` uses the retired `$policy_target` root MUST fail closed with `runtime_error:transform_invalid`, and any other `transform` whose `path` is rooted outside `$target` MUST fail closed with `runtime_error:transform_target_forbidden`. A `transform` whose `path` cannot be parsed, whose `path` does not resolve against the policy target, whose `value` cannot be set because of a path type mismatch, or whose `value` member is missing MUST fail closed with `runtime_error:transform_invalid`.
 
 In `enforce` mode the host applies the transform and the result is the transformed policy target. In `evaluate_only` mode the host validates the transform but applies none and returns no transformed policy target, so a shadow run surfaces a transform that could not resolve rather than hiding it until the first enforced request.
 

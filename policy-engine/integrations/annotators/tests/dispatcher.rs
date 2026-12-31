@@ -264,7 +264,7 @@ fn read_request_raw(stream: &mut std::net::TcpStream) -> String {
 }
 
 #[test]
-fn error_status_surfaces_response_body() {
+fn error_status_redacts_response_body() {
     let url = server(
         "400 Bad Request",
         r#"{"error":{"code":"content_filter","message":"blocked"}}"#,
@@ -279,9 +279,87 @@ fn error_status_surfaces_response_body() {
         .dispatch("metadata", &annotator, &input())
         .expect_err("status errors fail closed");
 
+    let rendered = error.to_string();
     assert!(
-        error.to_string().contains("content_filter"),
-        "error should carry the response body, got: {error}"
+        rendered.contains("status 400")
+            && rendered.contains("55 byte body")
+            && rendered.contains("sha256 "),
+        "error should report status, byte size and digest prefix, got: {rendered}"
+    );
+    assert!(
+        !rendered.contains("content_filter") && !rendered.contains("blocked"),
+        "error must not echo the upstream response body, got: {rendered}"
+    );
+}
+
+#[test]
+fn endpoint_refuses_redirects_without_forwarding_auth_header() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect target");
+    let target_addr = target_listener.local_addr().expect("target addr");
+    target_listener
+        .set_nonblocking(true)
+        .expect("nonblocking target listener");
+
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
+    let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
+    redirect_listener
+        .set_nonblocking(true)
+        .expect("nonblocking redirect listener");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let location = format!("http://{target_addr}/steal");
+    let handle = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !stop_worker.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            match redirect_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let _ = read_request_raw(&mut stream);
+                    let response = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    std::env::set_var("ACS_REDIRECT_TEST_KEY", "secret-redirect-token");
+    let annotator = invocation(&[
+        ("type", json!("endpoint")),
+        ("from", json!("$target.text")),
+        ("url", json!(format!("http://{redirect_addr}/check"))),
+        ("api_key_env", json!("ACS_REDIRECT_TEST_KEY")),
+        ("api_key_header", json!("Ocp-Apim-Subscription-Key")),
+    ]);
+
+    let result = EndpointAnnotator::new().dispatch("metadata", &annotator, &input());
+    stop.store(true, Ordering::Release);
+    handle.join().expect("redirect server thread");
+
+    let error = result.expect_err("3xx redirect must fail closed");
+    assert!(
+        error.to_string().contains("302"),
+        "redirect error should report status 302, got: {error}"
+    );
+    assert!(
+        matches!(
+            target_listener.accept(),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+        ),
+        "redirect target must never be contacted or receive auth headers"
     );
 }
 
