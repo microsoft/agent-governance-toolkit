@@ -40,8 +40,9 @@ host SDK signatures, but tightens several runtime validation and security rules:
   policy/entities/schema files on the first decision, caching them until the
   control is rebuilt.
 - **Opt-in in-process Rego and direct `agent-hooks-sdk` callers.** Enabling the
-  opt-in `rego` feature now shadows `time.now_ns`, `rand.intn`, `uuid.rfc4122`,
-  and `opa.runtime` (default OPA CLI evaluation is unaffected). Direct callers
+  opt-in `rego` feature now shadows the nondeterministic Rego builtins for
+  current time, random integers, UUID generation, and OPA runtime info (default
+  OPA CLI evaluation is unaffected). Direct callers
   of `agent-hooks-sdk` wire verdict parsing get strict rejection of unknown
   members, duplicate JSON keys, and excessive nesting
   (`host_error:verdict_invalid`), and direct callers of upstream
