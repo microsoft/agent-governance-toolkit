@@ -7,7 +7,9 @@ import asyncio
 import copy
 import hashlib
 import json
+import sqlite3
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -117,6 +119,7 @@ class Prepared:
     token: str
     call_id: str
     evidence: dict
+    created_at: float
 
 
 class TrustedBridge:
@@ -129,38 +132,129 @@ class TrustedBridge:
         session_token,
         actor,
         mode=EnforcementMode.ENFORCE,
+        state=None,
+        max_inflight=8,
     ):
         if EnforcementMode(mode) is not EnforcementMode.ENFORCE:
             raise ValueError("this bridge requires strict AGT enforcement")
         self.identity, self.actor = identity, actor
         self.session_id, self.session_token = session_id, session_token
         self.substrate, self.operator = substrate, operator
-        self.audit = AuditLog()
-        self.builder = SnapshotBuilder(
-            agent_id=str(identity.did), session_id=session_id
-        )
+        self.state = state
+        self.audit = state.audit_log() if state else AuditLog()
         self.control = AgentControl.from_native(
             MANIFEST, policy_dispatcher=BoundaryPolicy()
         )
         self.pending = {}
         self.prepared = {}
+        self._preparing = 0
         self.calls = set()
         self._lock = threading.Lock()
+        self._audit_lock = threading.Lock()
+        self._shutdown_lock = threading.Lock()
+        self._termination_done = threading.Event()
+        self._termination_done.set()
+        self._shutdown_verified = False
+        self._slots = threading.BoundedSemaphore(max_inflight)
         self.kill_switch = KillSwitch(callback_timeout=45)
         self.kill_switch.register_agent(str(identity.did), self._terminate)
         self.last_shutdown = None
-        self.workers = {}
+        self.workers = state.get("workers", {}) if state else {}
+        self.stopped = state.get("stopped", False) if state else False
 
     def _record(self, call_id, tool, arguments, result):
-        self.audit.log(
-            "execution_boundary",
-            str(self.identity.did),
-            tool,
-            data={"call_id": call_id, "session_id": self.session_id, "result": result},
-            arguments_hash=fingerprint(arguments),
-            trace_id=call_id,
-            outcome=result.get("outcome", result.get("decision", "unconfirmed")),
+        with self._audit_lock:
+            self.audit.log(
+                "execution_boundary",
+                str(self.identity.did),
+                tool,
+                data={
+                    "call_id": call_id,
+                    "session_id": self.session_id,
+                    "result": result,
+                },
+                arguments_hash=fingerprint(arguments),
+                trace_id=call_id,
+                outcome=result.get("outcome", result.get("decision", "unconfirmed")),
+            )
+
+    def export_audit(self):
+        with self._audit_lock:
+            if self.state and self.state.failed:
+                raise RuntimeError("controller audit persistence failed")
+            return self.audit.export()
+
+    def record_shutdown(self, result):
+        with self._audit_lock:
+            self.audit.log(
+                "shutdown",
+                str(self.identity.did),
+                "emergency_stop",
+                data=result,
+                outcome="confirmed" if result["terminated"] else "unconfirmed",
+            )
+
+    def readiness(self):
+        try:
+            if self.state:
+                self.state.check()
+            status = self.substrate.request(
+                "GET", "/integration/health", None, self.session_token
+            )
+            with self._lock:
+                changed = status.get("workers") != self.workers
+            if changed:
+                self.recover()
+            ready = (
+                not self.stopped
+                and status.get("ready") is True
+                and status.get("agent_did") == str(self.identity.did)
+                and status.get("session_id") == self.session_id
+            )
+        except (OSError, RuntimeError, sqlite3.Error, httpx.HTTPError, ValueError):
+            ready = False
+        return {
+            "ready": ready,
+            "identity": str(self.identity.did),
+            "session_id": self.session_id,
+            "native_policy": True,
+        }
+
+    def recover(self):
+        status = self.substrate.request(
+            "GET", "/integration/health?recovery=true", None, self.session_token
         )
+        if (
+            status.get("agent_did") != str(self.identity.did)
+            or status.get("session_id") != self.session_id
+        ):
+            raise RuntimeError("recovery identity mismatch")
+        observed = status["workers"]
+        confirmed = status.get("stopped_workers", {})
+        with self._lock:
+            previous = dict(self.workers)
+            for generation, runtime_id in previous.items():
+                if (
+                    observed.get(generation) != runtime_id
+                    and confirmed.get(generation) != runtime_id
+                ):
+                    raise RuntimeError("previous worker state cannot be confirmed")
+            self.workers = observed
+            if self.state:
+                self.state.set("workers", self.workers)
+        if previous != observed:
+            with self._audit_lock:
+                self.audit.log(
+                    "recovery",
+                    str(self.identity.did),
+                    "worker_reconciliation",
+                    data={
+                        "previous_workers": previous,
+                        "workers": observed,
+                        "confirmed_stops": confirmed,
+                    },
+                    outcome="confirmed",
+                )
 
     async def _approval(self, point, result):
         call_id = result.policy_input["snapshot"]["tool_call"]["id"]
@@ -195,6 +289,39 @@ class TrustedBridge:
         record["loop"].call_soon_threadsafe(record["event"].set)
 
     async def run(self, tool, arguments, call_id, prepare_only=False):
+        if not self._slots.acquire(blocking=False):
+            return {
+                "decision": "deny",
+                "system": "bridge",
+                "reason": "capacity_reached",
+            }
+        reserved = False
+        try:
+            if prepare_only:
+                with self._lock:
+                    self.prepared = {
+                        key: item
+                        for key, item in self.prepared.items()
+                        if time.monotonic() - item.created_at < 300
+                    }
+                    if len(self.prepared) + self._preparing >= 64:
+                        return {
+                            "decision": "deny",
+                            "system": "bridge",
+                            "reason": "capacity_reached",
+                        }
+                    self._preparing += 1
+                    reserved = True
+            if self.state:
+                self.state.check()
+            return await self._run(tool, arguments, call_id, prepare_only)
+        finally:
+            if reserved:
+                with self._lock:
+                    self._preparing -= 1
+            self._slots.release()
+
+    async def _run(self, tool, arguments, call_id, prepare_only=False):
         arguments = copy.deepcopy(arguments)
         evidence = {
             "call_id": call_id,
@@ -209,7 +336,10 @@ class TrustedBridge:
                 "reason": "worker_requires_immediate_start",
             }
         with self._lock:
-            if call_id in self.calls:
+            accepted = (
+                self.state.claim(call_id) if self.state else call_id not in self.calls
+            )
+            if not accepted:
                 result = {
                     "decision": "deny",
                     "system": "bridge",
@@ -217,7 +347,20 @@ class TrustedBridge:
                 }
                 self._record(call_id, tool, arguments, result)
                 return result
-            self.calls.add(call_id)
+            if not self.state:
+                if len(self.calls) >= 10000:
+                    raise RuntimeError("session call capacity reached")
+                self.calls.add(call_id)
+            stopped = self.stopped
+        if stopped:
+            value = {
+                "decision": "deny",
+                "system": "bridge",
+                "reason": "controller_stopped",
+                "evidence": evidence,
+            }
+            self._record(call_id, tool, arguments, value)
+            return value
 
         async def execute(effective):
             evidence["agt"]["execution_permitted"] = True
@@ -238,14 +381,16 @@ class TrustedBridge:
             ).hexdigest()
             if prepare_only:
                 handle = uuid.uuid4().hex
-                self.prepared[handle] = Prepared(
-                    tool,
-                    copy.deepcopy(effective),
-                    action,
-                    authorized["execution_token"],
-                    call_id,
-                    copy.deepcopy(evidence),
-                )
+                with self._lock:
+                    self.prepared[handle] = Prepared(
+                        tool,
+                        copy.deepcopy(effective),
+                        action,
+                        authorized["execution_token"],
+                        call_id,
+                        copy.deepcopy(evidence),
+                        time.monotonic(),
+                    )
                 return {
                     "decision": "allow",
                     "outcome": "prepared",
@@ -274,7 +419,10 @@ class TrustedBridge:
                     },
                     self.session_token,
                 )
-                self.workers[started["generation_id"]] = started["runtime_id"]
+                with self._lock:
+                    self.workers[started["generation_id"]] = started["runtime_id"]
+                    if self.state:
+                        self.state.set("workers", self.workers)
                 result.update(started)
             return {**result, "system": "gov-sub"}
 
@@ -284,7 +432,9 @@ class TrustedBridge:
                 arguments,
                 execute,
                 tool_call_id=call_id,
-                snapshot=self.builder,
+                snapshot=SnapshotBuilder(
+                    agent_id=str(self.identity.did), session_id=self.session_id
+                ),
                 mode=EnforcementMode.ENFORCE,
                 approval_resolver=self._approval,
             )
@@ -317,17 +467,44 @@ class TrustedBridge:
                 "reason": "substrate_unavailable",
             }
         except (TimeoutError, ValueError, httpx.HTTPError):
-            value = {"decision": "deny", "system": "bridge", "reason": "unconfirmed"}
+            value = {"decision": "deny", "outcome": "unconfirmed",
+                     "system": "bridge", "reason": "unconfirmed"}
         value = {**value, "evidence": evidence}
         self._record(call_id, tool, arguments, value)
         return value
 
     async def dispatch(self, handle, arguments):
+        if not self._slots.acquire(blocking=False):
+            return {
+                "decision": "deny",
+                "system": "bridge",
+                "reason": "capacity_reached",
+            }
+        try:
+            if self.state:
+                self.state.check()
+            return await self._dispatch(handle, arguments)
+        finally:
+            self._slots.release()
+
+    async def _dispatch(self, handle, arguments):
         prepared = self.prepared[handle]
         evidence = copy.deepcopy(prepared.evidence)
         evidence["authorization_agt"] = evidence["agt"]
         evidence["agt"] = {"mode": "enforce", "execution_permitted": False}
-        if fingerprint(arguments) != fingerprint(prepared.arguments):
+        if self.stopped:
+            result = {
+                "decision": "deny",
+                "system": "bridge",
+                "reason": "controller_stopped",
+            }
+        elif time.monotonic() - prepared.created_at >= 300:
+            result = {
+                "decision": "deny",
+                "system": "bridge",
+                "reason": "prepared_expired",
+            }
+        elif fingerprint(arguments) != fingerprint(prepared.arguments):
             result = {
                 "decision": "deny",
                 "system": "bridge",
@@ -355,7 +532,9 @@ class TrustedBridge:
                     copy.deepcopy(arguments),
                     execute,
                     tool_call_id=prepared.call_id,
-                    snapshot=self.builder,
+                    snapshot=SnapshotBuilder(
+                        agent_id=str(self.identity.did), session_id=self.session_id
+                    ),
                     mode=EnforcementMode.ENFORCE,
                     approval_resolver=self._approval,
                 )
@@ -389,6 +568,7 @@ class TrustedBridge:
             except (TimeoutError, ValueError, httpx.HTTPError):
                 result = {
                     "decision": "deny",
+                    "outcome": "unconfirmed",
                     "system": "bridge",
                     "reason": "unconfirmed",
                 }
@@ -407,7 +587,13 @@ class TrustedBridge:
             },
         )
         self.last_shutdown = result
-        if (
+        if not self._receipt_matches(result):
+            raise RuntimeError("worker shutdown is unconfirmed")
+
+    def _receipt_matches(self, result):
+        if not isinstance(result, dict):
+            return False
+        return not (
             result.get("agent_did") != str(self.identity.did)
             or result.get("session_id") != self.session_id
             or result.get("shutdown_confirmed") is not True
@@ -421,17 +607,39 @@ class TrustedBridge:
                 not item.get("confirmed") or not item.get("runtime_id")
                 for item in result["workers"]
             )
-        ):
-            raise RuntimeError("worker shutdown is unconfirmed")
+        )
 
-    def shutdown(self):
+    def _termination_attempt(self):
+        try:
+            self._terminate()
+            self._shutdown_verified = True
+        finally:
+            self._termination_done.set()
+
+    def _stop_attempt(self):
+        if self._shutdown_verified and self._receipt_matches(self.last_shutdown):
+            return {"terminated": True, "agent_did": str(self.identity.did),
+                    "session_id": self.session_id, "receipt": self.last_shutdown}
+        if not self._termination_done.is_set():
+            return {"terminated": False, "agent_did": str(self.identity.did),
+                    "session_id": self.session_id, "receipt": None}
         self.last_shutdown = None
+        self._shutdown_verified = False
+        self._termination_done.clear()
+        self.kill_switch.register_agent(str(self.identity.did), self._termination_attempt)
         result = self.kill_switch.kill(
             str(self.identity.did), self.session_id, KillReason.MANUAL
         )
-        return {
-            "terminated": result.terminated,
-            "agent_did": result.agent_did,
-            "session_id": result.session_id,
-            "receipt": self.last_shutdown,
-        }
+        return {"terminated": result.terminated, "agent_did": result.agent_did,
+                "session_id": result.session_id, "receipt": self.last_shutdown}
+
+    def shutdown(self):
+        with self._shutdown_lock:
+            with self._lock:
+                self.stopped = True
+            try:
+                if self.state:
+                    self.state.set("stopped", True)
+            finally:
+                result = self._stop_attempt()
+            return result

@@ -12,7 +12,7 @@ COPY --from=native /wheels /wheels
 RUN pip install --no-cache-dir /wheels/*.whl fastapi==0.115.12 uvicorn==0.34.2 httpx==0.28.1 cryptography==46.0.2 pydantic==2.11.4 python-dateutil==2.9.0.post0 email-validator==2.2.0
 COPY agent-governance-python/agent-hypervisor/src/hypervisor /agt/hypervisor
 COPY agent-governance-python/agent-mesh/src/agentmesh /agt/agentmesh
-COPY examples/gov-substrate/bridge.py examples/gov-substrate/controller.py examples/gov-substrate/transport.py examples/gov-substrate/shutdown_probe.py /integration/
+COPY examples/gov-substrate/bridge.py examples/gov-substrate/controller.py examples/gov-substrate/transport.py examples/gov-substrate/shutdown_probe.py examples/gov-substrate/state.py /integration/
 ENV PYTHONPATH=/agt:/integration PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /integration
 CMD ["python", "controller.py"]

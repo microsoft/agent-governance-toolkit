@@ -22,6 +22,9 @@
 # agent-os/.../event_sink.py (sanctioned audit-event HMAC signer that produces
 # tamper-evident signed CloudEvents; parallels the existing agent-os
 # mcp_message_signer.py HMAC replay-protection primitive).
+# The Gov-Substrate example uses standard-library SHA-256 for evidence and
+# hmac.compare_digest for credential checks. Only its exact existing import
+# lines below are exempt; other crypto imports in those files still fail.
 set -euo pipefail
 
 BASE_REF="${1:-origin/main}"
@@ -76,7 +79,19 @@ ADDED=$(git diff "$BASE_REF"...HEAD --diff-filter=ACMR -U0 -- \
   ':!agent-governance-python/agt-policies/src/agt/cli/_migrate_resolution/build.py' \
   ':!agent-governance-typescript/src/credential-vault.ts' \
   ':!*test*' ':!*spec*' ':!ci/no-custom-crypto.sh' \
-  | grep -E '^\+[^+]' || true)
+  | awk '
+      /^diff --git / { file = ""; in_hunk = 0 }
+      /^@@/ { in_hunk = 1 }
+      !in_hunk && /^\+\+\+ b\// { file = substr($0, 7) }
+      $0 == "+import hashlib" && (file == "examples/gov-substrate/bridge.py" ||
+        file == "examples/gov-substrate/receiver.py" ||
+        file == "examples/gov-substrate/run_proof.py" ||
+        file == "examples/gov-substrate/substrate_service.py" ||
+        file == "examples/gov-substrate/worker.py") { next }
+      $0 == "+import hmac" && file == "examples/gov-substrate/substrate_service.py" { next }
+      { print }
+    ' \
+  | { grep -E '^\+[^+]' || [ "$?" -eq 1 ]; })
 
 if [ -z "$ADDED" ]; then
   echo "✅ no-custom-crypto: no new lines outside crypto modules"

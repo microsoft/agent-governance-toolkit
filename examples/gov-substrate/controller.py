@@ -1,14 +1,15 @@
 # Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Trusted AGT controller. Worker and operator applications use different sockets."""
 
-import json
-from pathlib import Path
+import sqlite3
 
 from agentmesh.identity.agent_id import AgentIdentity
 from bridge import TrustedBridge
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
-from transport import UnixClient, serve_roles
+from state import ControllerState, read_private_json
+from transport import RequestLimits, UnixClient, serve_roles
 
 
 class ToolRequest(BaseModel):
@@ -33,17 +34,46 @@ class DispatchRequest(BaseModel):
 
 def applications(config):
     identity = AgentIdentity.model_validate(config["identity"])
-    substrate = UnixClient("/substrate/api.sock", config["agent_token"])
-    session = substrate.request("POST", "/sessions", {})
-    bridge = TrustedBridge(
-        identity,
-        config["session_id"],
-        substrate,
-        UnixClient("/operator/stop.sock", config["control_token"], timeout=40),
-        session["session_token"],
-        config["actor"],
+    state = ControllerState(
+        config.get("state_path", "/controller-state/controller.db"),
+        [str(identity.did), config["session_id"], config["actor"]],
     )
+    substrate = UnixClient("/substrate/api.sock", config["agent_token"])
+    try:
+        session = state.get("session")
+        if session is None:
+            session = substrate.request("POST", "/sessions", {})
+            state.set("session", session)
+    except BaseException:
+        state.close()
+        raise
+    try:
+        bridge = TrustedBridge(
+            identity,
+            config["session_id"],
+            substrate,
+            UnixClient("/operator/stop.sock", config["control_token"], timeout=40),
+            session["session_token"],
+            config["actor"],
+            state=state,
+        )
+        bridge.recover()
+    except BaseException:
+        state.close()
+        raise
     worker, admin = FastAPI(), FastAPI()
+    worker.add_middleware(RequestLimits, max_inflight=8)
+    admin.add_middleware(RequestLimits, max_inflight=4)
+    worker.state.bridge = admin.state.bridge = bridge
+
+    async def unavailable(request, exc):
+        return JSONResponse(
+            {"detail": "controller state unavailable", "outcome": "unconfirmed"}, 503
+        )
+
+    for app in (worker, admin):
+        app.add_exception_handler(sqlite3.Error, unavailable)
+        app.add_exception_handler(RuntimeError, unavailable)
 
     @worker.post("/tools")
     async def tool(body: ToolRequest):
@@ -51,12 +81,8 @@ def applications(config):
 
     @admin.get("/health")
     def health():
-        return {
-            "ready": True,
-            "identity": str(identity.did),
-            "session_id": bridge.session_id,
-            "native_policy": True,
-        }
+        status = bridge.readiness()
+        return JSONResponse(status, 200 if status["ready"] else 503)
 
     @admin.get("/approvals")
     def approvals():
@@ -91,26 +117,18 @@ def applications(config):
     @admin.post("/shutdown")
     def shutdown():
         result = bridge.shutdown()
-        bridge.audit.log(
-            "shutdown",
-            str(identity.did),
-            "emergency_stop",
-            data=result,
-            outcome="confirmed" if result["terminated"] else "unconfirmed",
-        )
+        bridge.record_shutdown(result)
         return result
 
     @admin.get("/audit")
     def audit():
-        return bridge.audit.export()
+        return bridge.export_audit()
 
     return worker, admin
 
 
 if __name__ == "__main__":
-    configuration = json.loads(
-        Path("/config/controller.json").read_text(encoding="utf-8")
-    )
+    configuration = read_private_json("/config/controller.json")
     worker_app, admin_app = applications(configuration)
     serve_roles(
         [

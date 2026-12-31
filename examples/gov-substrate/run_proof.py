@@ -15,17 +15,19 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from state import write_private_json
+
 HERE = Path(__file__).resolve().parent
 AGT = HERE.parents[1]
-GOV_COMMIT = "03f715bde3f5f28c39870090036dc02e0e147f50"
+GOV_SOURCE = json.loads((HERE / "gov-substrate-source.json").read_text(encoding="utf-8"))
 IMAGES = {
     "controller": "agt-gov-example-controller:local",
-    "substrate": "agt-gov-example-substrate:local",
+    "substrate": "agt-gov-example-substrate:rotation-candidate",
     "worker": "agt-gov-example-worker:local",
 }
 
 
-def command(*args, timeout=90, check=True):
+def command(*args, timeout=90, check=True, input_data=None):
     result = subprocess.run(
         list(args),
         capture_output=True,
@@ -34,6 +36,7 @@ def command(*args, timeout=90, check=True):
         errors="replace",
         timeout=timeout,
         check=False,
+        input=input_data,
     )
     if check and result.returncode:
         raise RuntimeError(result.stderr[-5000:] or result.stdout[-5000:])
@@ -53,22 +56,28 @@ def wait_for(operation, predicate=bool, timeout=40):
     raise AssertionError("bounded readiness check failed")
 
 
+def verify_gov_source(source):
+    source = Path(source).resolve()
+    actual = {
+        path.relative_to(source).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in (source / "src").rglob("*")
+        if path.is_file()
+    }
+    if actual != GOV_SOURCE["source_sha256"]:
+        raise ValueError(
+            "Gov-Substrate source does not match gov-substrate-source.json; "
+            "the pinned published source snapshot is required"
+        )
+    return source
+
+
 class Deployment:
     def __init__(self, gov_source):
-        self.gov_source = Path(gov_source).resolve()
-        actual = command(
-            "git", "-C", str(self.gov_source), "rev-parse", "HEAD"
-        ).stdout.strip()
-        if (
-            actual != GOV_COMMIT
-            or command(
-                "git", "-C", str(self.gov_source), "status", "--porcelain"
-            ).stdout
-        ):
-            raise ValueError("Gov-Substrate must be a clean v0.7.0 checkout")
+        self.gov_source = verify_gov_source(gov_source)
         self.project = "agtgov" + uuid.uuid4().hex[:12]
         self.local = HERE / ".local" / self.project
-        self.local.mkdir(parents=True)
+        self.local.mkdir(mode=0o700, parents=True)
+        self.configurations = {}
         self.workers = {}
         self.records = []
         self.started = time.time()
@@ -152,6 +161,8 @@ class Deployment:
                         "cap_drop": ["ALL"],
                         "security_opt": ["no-new-privileges:true"],
                         "pids_limit": 32,
+                        "mem_limit": "128m",
+                        "cpus": 0.5,
                         "tmpfs": ["/tmp:size=4m"],
                         "volumes": ["bridge:/bridge:ro"],
                     }
@@ -162,11 +173,16 @@ class Deployment:
             },
         )
         hardening = {
+            "restart": "unless-stopped",
+            "init": True,
             "read_only": True,
             "pull_policy": "never",
             "cap_drop": ["ALL"],
             "security_opt": ["no-new-privileges:true"],
             "tmpfs": ["/tmp:size=16m"],
+            "mem_limit": "512m",
+            "cpus": 1.0,
+            "pids_limit": 128,
         }
 
         def sources(*names):
@@ -189,7 +205,7 @@ class Deployment:
                         **hardening,
                         "image": IMAGES["substrate"],
                         "command": ["python", "/integration/receiver.py", "smtp"],
-                        "network_mode": "service:substrate",
+                        "networks": ["effects"],
                         "volumes": sources("receiver.py") + ["effects:/proof"],
                     },
                     "substrate": {
@@ -199,7 +215,7 @@ class Deployment:
                         "volumes": sources("substrate_service.py", "transport.py")
                         + [
                             str(self.gov_source / "src") + ":/gov-src:ro",
-                            str(self.local) + ":/config:ro",
+                            "substrate_config:/config:ro",
                             "state:/state",
                             "workspace:/workspace",
                             "substrate:/substrate",
@@ -207,7 +223,7 @@ class Deployment:
                             "effects:/proof",
                             "/var/run/docker.sock:/var/run/docker.sock",
                         ],
-                        "networks": ["effects"],
+                        "network_mode": "service:smtp_receiver",
                     },
                     "controller": {
                         **hardening,
@@ -220,13 +236,27 @@ class Deployment:
                             "shutdown_probe.py",
                         )
                         + [
-                            str(self.local / "controller.json")
-                            + ":/config/controller.json:ro",
+                            "controller_config:/config:ro",
+                            "controller_state:/controller-state",
                             "bridge:/bridge",
                             "admin:/admin",
                             "substrate:/substrate:ro",
                             "operator:/operator:ro",
                         ],
+                        "healthcheck": {
+                            "test": [
+                                "CMD",
+                                "python",
+                                "/integration/transport.py",
+                                "/admin/controller.sock",
+                                "GET",
+                                "/health",
+                            ],
+                            "interval": "10s",
+                            "timeout": "8s",
+                            "retries": 3,
+                            "start_period": "15s",
+                        },
                     },
                 },
                 "networks": {"effects": {"internal": True}},
@@ -240,13 +270,62 @@ class Deployment:
                         "operator",
                         "bridge",
                         "admin",
+                        "controller_config",
+                        "substrate_config",
+                        "controller_state",
                     )
                 },
             },
         )
 
     def _write(self, name, value):
-        (self.local / name).write_text(json.dumps(value, indent=2), encoding="utf-8")
+        self.configurations[name] = value
+        write_private_json(self.local / name, value)
+
+    def stage_configuration(self):
+        for volume, names in (
+            ("controller_config", ("controller.json",)),
+            ("substrate_config", ("substrate.json", "worker-compose.json")),
+        ):
+            name = self.project + "-" + volume
+            command(
+                "docker",
+                "volume",
+                "create",
+                "--label",
+                "com.docker.compose.project=" + self.project,
+                "--label",
+                "com.docker.compose.volume=" + volume,
+                name,
+            )
+            code = (
+                "import json,os,sys; from state import write_private_json; "
+                "os.chmod('/config',0o700); "
+                "[write_private_json('/config/'+k,v) for k,v in json.load(sys.stdin).items()]"
+            )
+            command(
+                "docker",
+                "run",
+                "--rm",
+                "--interactive",
+                "--pull",
+                "never",
+                "--network",
+                "none",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "-v",
+                name + ":/config",
+                IMAGES["controller"],
+                "python",
+                "-B",
+                "-c",
+                code,
+                input_data=json.dumps({key: self.configurations[key] for key in names}),
+            )
 
     def compose(self, *args):
         return command(
@@ -293,6 +372,7 @@ class Deployment:
         )
 
     def start(self, launch_worker=True):
+        self.stage_configuration()
         self.compose("up", "-d", "receiver", "substrate", "smtp_receiver")
         try:
             wait_for(lambda: self.substrate_rpc("GET", "/integration/input"))
@@ -514,7 +594,7 @@ def prove(gov_source):
             "agt_commit": command(
                 "git", "-C", str(AGT), "rev-parse", "HEAD"
             ).stdout.strip(),
-            "gov_substrate_commit": GOV_COMMIT,
+            "gov_substrate_source": GOV_SOURCE,
             "real_native_agt": True,
             "real_docker_workers": True,
             "model_calls": 0,
@@ -523,7 +603,7 @@ def prove(gov_source):
                 for path in sorted(HERE.iterdir())
                 if path.is_file()
                 and (
-                    path.suffix in (".py", ".ini", ".md")
+                    path.suffix in (".py", ".ini", ".md", ".json")
                     or path.name.startswith("Dockerfile")
                 )
             },

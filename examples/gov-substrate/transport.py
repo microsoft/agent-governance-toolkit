@@ -1,16 +1,23 @@
 # Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Local role-separated JSON transport for the integration example."""
 
-# cspell:ignore PEERCRED getsockopt
+# cspell:ignore PEERCRED getsockopt RDWR geteuid ECONNREFUSED EADDRINUSE
 
+import asyncio
+import errno
+import fcntl
 import json
+import os
 import socket
+import stat
 import struct
 import threading
 from pathlib import Path
 
 import httpx
 import uvicorn
+from starlette.responses import JSONResponse
+from state import private_open
 
 
 class UnixClient:
@@ -39,9 +46,39 @@ class RoleSocket(socket.socket):
         super().__init__(socket.AF_UNIX, socket.SOCK_STREAM)
         self.uid = uid
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.bind(path)
-        Path(path).chmod(mode)
-        self.listen(128)
+        self._owner = private_open(path + ".lock", os.O_CREAT | os.O_RDWR)
+        try:
+            fcntl.flock(self._owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.path.lexists(path):
+                info = os.lstat(path)
+                if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+                    raise PermissionError(
+                        "refusing to replace an unowned or non-socket path"
+                    )
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    probe.connect(path)
+                except OSError as exc:
+                    if exc.errno != errno.ECONNREFUSED:
+                        raise
+                    os.unlink(path)
+                else:
+                    raise OSError(errno.EADDRINUSE, "socket is still active")
+                finally:
+                    probe.close()
+            self.bind(path)
+            Path(path).chmod(mode)
+            self.listen(128)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        super().close()
+        owner = getattr(self, "_owner", None)
+        if owner is not None:
+            os.close(owner)
+            self._owner = None
 
     def accept(self):
         connection, address = super().accept()
@@ -63,7 +100,9 @@ def serve_roles(roles):
     servers, threads = [], []
     for application, path, uid, mode in roles:
         listener = RoleSocket(path, uid, mode)
-        server = uvicorn.Server(uvicorn.Config(application, log_level="error"))
+        server = uvicorn.Server(
+            uvicorn.Config(application, log_level="error", timeout_keep_alive=5)
+        )
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
         thread.start()
         servers.append(server)
@@ -76,6 +115,56 @@ def serve_roles(roles):
             server.should_exit = True
         for thread in threads:
             thread.join(30)
+
+
+class RequestLimits:
+    def __init__(self, app, max_inflight=8, max_body=65536, body_timeout=5):
+        if max_inflight < 1 or max_body < 1 or body_timeout <= 0:
+            raise ValueError("request limits must be positive")
+        self.app, self.max_body = app, max_body
+        self.body_timeout = body_timeout
+        self.slots = threading.BoundedSemaphore(max_inflight)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        if not self.slots.acquire(blocking=False):
+            return await JSONResponse({"detail": "request capacity reached"}, 503)(
+                scope, receive, send
+            )
+        try:
+            chunks, size = [], 0
+            try:
+                async with asyncio.timeout(self.body_timeout):
+                    while True:
+                        message = await receive()
+                        if message["type"] == "http.disconnect":
+                            return
+                        size += len(message.get("body", b""))
+                        if size > self.max_body:
+                            return await JSONResponse(
+                                {"detail": "request body too large"}, 413
+                            )(scope, receive, send)
+                        chunks.append(message.get("body", b""))
+                        if not message.get("more_body"):
+                            break
+            except TimeoutError:
+                return await JSONResponse({"detail": "request body timed out"}, 408)(
+                    scope, receive, send
+                )
+            body = b"".join(chunks)
+            delivered = False
+
+            async def bounded_receive():
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await receive()
+
+            await self.app(scope, bounded_receive, send)
+        finally:
+            self.slots.release()
 
 
 if __name__ == "__main__":

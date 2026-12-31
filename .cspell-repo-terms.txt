@@ -1379,3 +1379,12 @@ deadbeefdeadbeef
 gaierror
 getaddrinfo
 sockaddr
+
+# --- Governance Substrate example Python API identifiers ---
+cmdline
+fcntl
+fetchall
+ISREG
+ISSOCK
+lexists
+smtplib
