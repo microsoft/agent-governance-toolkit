@@ -1,0 +1,67 @@
+# Three-Law Runtime Guard (Authority / Autonomy / Accountability)
+# ============================================================
+# A minimal, testable policy template for regulated workflows.
+# Based on the A1/A2/A3 pattern from ai-a3-laws (CC0).
+#
+# A1 Authority: an action must be within the configured authority_scope
+# A2 Autonomy: high-risk actions require human_review=True
+# A3 Accountability: every decision must carry actor_id + decision_id
+#
+# Usage: Import this policy in your governed agent's policy config.
+# Adjust authority_scope_allowed and high_risk_actions for your domain.
+
+version: "1"
+kind: PolicyTemplate
+metadata:
+  name: three-law-guard
+  description: Three-law runtime guard (Authority/Autonomy/Accountability)
+  version: "1.0.0"
+
+# A1: Authority - whitelist of permitted capabilities
+authority_rules:
+  - name: check_capability
+    description: |
+      Verify the requested capability is in the agent's allowed scope.
+      Maps to A1 (Authority) from the three-law pattern.
+    condition: "capability in authority_scope_allowed"
+    action: deny
+    message: "Capability {{capability}} not in authority scope {{authority_scope_allowed}}"
+
+# A2: Autonomy - high-risk actions require human review
+autonomy_rules:
+  - name: require_human_review
+    description: |
+      Block high-risk actions unless human_review=True.
+      Maps to A2 (Autonomy) from the three-law pattern.
+    condition: "action in high_risk_actions and not human_review"
+    action: deny
+    message: "Action {{action}} requires human_review=true"
+
+# A3: Accountability - ensure actor_id and decision_id are present
+accountability_rules:
+  - name: require_audit_identity
+    description: |
+      Every decision must carry actor_id and decision_id for auditing.
+      Maps to A3 (Accountability) from the three-law pattern.
+    condition: "not (actor_id and decision_id)"
+    action: deny
+    message: "Missing actor_id or decision_id; audit trail required"
+
+# Configuration defaults (override in policy instance)
+config:
+  authority_scope_allowed:
+    - "read:docs"
+    - "write:reports"
+    - "execute:analysis"
+  
+  high_risk_actions:
+    - "delete:data"
+    - "write:config"
+    - "execute:admin"
+  
+  # Minimum required audit fields for A3 compliance
+  required_audit_fields:
+    - "actor_id"
+    - "decision_id"
+    - "timestamp"
+    - "action"
