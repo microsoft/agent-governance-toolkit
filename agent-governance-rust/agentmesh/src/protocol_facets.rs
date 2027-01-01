@@ -310,59 +310,254 @@ fn split_sql_statements(sql: &str) -> Vec<String> {
     out
 }
 
-/// For a CTE-prefixed query, find the first DML keyword at top-level
-/// paren depth. Falls back to SELECT.
-fn detect_cte_inner_verb(query: &str) -> &'static str {
-    let mut depth: i32 = 0;
-    let mut quote: Option<char> = None;
-    let mut token = String::new();
-    let mut saw_with = false;
-    let bytes: Vec<char> = query.chars().collect();
-    for &ch in bytes.iter().chain(std::iter::once(&' ')) {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
+const MAX_CTE_PAREN_DEPTH: usize = 64;
+
+fn is_cte_paren_trailing_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "UNION"
+            | "INTERSECT"
+            | "EXCEPT"
+            | "ORDER"
+            | "LIMIT"
+            | "OFFSET"
+            | "FETCH"
+            | "FOR"
+            | "INTO"
+            | "OPTION"
+    )
+}
+
+fn skip_ws_chars(chars: &[char], mut i: usize, end: usize) -> usize {
+    while i < end && chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_word_upper_chars(chars: &[char], mut i: usize, end: usize) -> (String, usize) {
+    let start = i;
+    if i < end && (chars[i].is_ascii_alphabetic() || chars[i] == '_') {
+        i += 1;
+        while i < end && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+            i += 1;
+        }
+    }
+    let word: String = chars[start..i].iter().collect();
+    (word.to_ascii_uppercase(), i)
+}
+
+fn skip_cte_ident_chars(chars: &[char], mut i: usize, end: usize) -> Option<usize> {
+    if i >= end {
+        return None;
+    }
+    let ch = chars[i];
+    if ch == '"' || ch == '`' || ch == '\'' {
+        i += 1;
+        while i < end {
+            if chars[i] == ch {
+                if i + 1 < end && chars[i + 1] == ch {
+                    i += 2;
+                    continue;
+                }
+                return Some(i + 1);
             }
+            i += 1;
+        }
+        return None;
+    }
+    if ch == '[' {
+        i += 1;
+        while i < end {
+            if chars[i] == ']' {
+                if i + 1 < end && chars[i + 1] == ']' {
+                    i += 2;
+                    continue;
+                }
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    if ch.is_ascii_alphabetic() || ch == '_' {
+        i += 1;
+        while i < end && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+            i += 1;
+        }
+        return Some(i);
+    }
+    None
+}
+
+fn find_matching_paren_chars(chars: &[char], open_idx: usize, end: usize) -> Option<usize> {
+    let mut depth: i32 = 0;
+    let mut i = open_idx;
+    while i < end {
+        let ch = chars[i];
+        if ch == '\'' || ch == '"' || ch == '`' {
+            i += 1;
+            let mut closed = false;
+            while i < end {
+                if chars[i] == ch {
+                    if i + 1 < end && chars[i + 1] == ch {
+                        i += 2;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            i += 1;
             continue;
         }
-        if ch == '\'' || ch == '"' || ch == '`' {
-            quote = Some(ch);
+        if ch == '[' {
+            i += 1;
+            let mut closed = false;
+            while i < end {
+                if chars[i] == ']' {
+                    if i + 1 < end && chars[i + 1] == ']' {
+                        i += 2;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            i += 1;
             continue;
         }
         if ch == '(' {
             depth += 1;
-            token.clear();
-            continue;
-        }
-        if ch == ')' {
-            depth = (depth - 1).max(0);
-            token.clear();
-            continue;
-        }
-        if ch.is_ascii_alphabetic() || ch == '_' {
-            token.push(ch);
-            continue;
-        }
-        if !token.is_empty() {
+        } else if ch == ')' {
+            depth -= 1;
             if depth == 0 {
-                let up = token.to_ascii_uppercase();
-                if !saw_with && up == "WITH" {
-                    saw_with = true;
-                } else {
-                    match up.as_str() {
-                        "SELECT" => return "SELECT",
-                        "INSERT" => return "INSERT",
-                        "UPDATE" => return "UPDATE",
-                        "DELETE" => return "DELETE",
-                        "MERGE" => return "MERGE",
-                        _ => {}
-                    }
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_cte_list_chars(chars: &[char], start: usize, end: usize) -> Option<usize> {
+    let mut pos = skip_ws_chars(chars, start, end);
+    let (maybe_rec, after_rec) = read_word_upper_chars(chars, pos, end);
+    if maybe_rec == "RECURSIVE" {
+        pos = skip_ws_chars(chars, after_rec, end);
+    }
+
+    loop {
+        let after_name = skip_cte_ident_chars(chars, pos, end)?;
+        pos = skip_ws_chars(chars, after_name, end);
+
+        // Optional column list: cte_name(col1, col2, ...)
+        if pos < end && chars[pos] == '(' {
+            let col_close = find_matching_paren_chars(chars, pos, end)?;
+            pos = skip_ws_chars(chars, col_close + 1, end);
+        }
+
+        let (as_word, after_as) = read_word_upper_chars(chars, pos, end);
+        if as_word != "AS" {
+            return None;
+        }
+        pos = skip_ws_chars(chars, after_as, end);
+
+        // Optional [NOT] MATERIALIZED (PostgreSQL / SQLite)
+        let (mod_word, after_mod) = read_word_upper_chars(chars, pos, end);
+        if mod_word == "NOT" {
+            pos = skip_ws_chars(chars, after_mod, end);
+            let (mat_word, after_mat) = read_word_upper_chars(chars, pos, end);
+            if mat_word != "MATERIALIZED" {
+                return None;
+            }
+            pos = skip_ws_chars(chars, after_mat, end);
+        } else if mod_word == "MATERIALIZED" {
+            pos = skip_ws_chars(chars, after_mod, end);
+        }
+
+        if pos >= end || chars[pos] != '(' {
+            return None;
+        }
+        let body_close = find_matching_paren_chars(chars, pos, end)?;
+        pos = skip_ws_chars(chars, body_close + 1, end);
+
+        if pos < end && chars[pos] == ',' {
+            pos = skip_ws_chars(chars, pos + 1, end);
+            continue;
+        }
+        return Some(pos);
+    }
+}
+
+/// For a CTE-prefixed query (`WITH [RECURSIVE] <cte>, ... <main>`), parse the
+/// CTE definition list to locate the start of the main statement and classify
+/// its leading verb. Handles `SELECT(...)`, parenthesized main queries (and
+/// nested `WITH` inside them), `REPLACE`, and maps PostgreSQL `TABLE <name>`
+/// to `SELECT` (note: `target` remains empty for bare `TABLE <name>` because
+/// clause regexes only scan `FROM`/`JOIN`/`INTO`/`UPDATE`). Rejects stray
+/// trailing parenthesized groups after a parenthesized main query and returns
+/// `"UNKNOWN"` when the header is malformed or the main verb is unrecognized.
+fn detect_cte_inner_verb(query: &str) -> &'static str {
+    let chars: Vec<char> = query.chars().collect();
+    let mut pos = 0;
+    let mut end = chars.len();
+    let mut paren_depth = 0;
+    loop {
+        pos = skip_ws_chars(&chars, pos, end);
+        if pos >= end {
+            return "UNKNOWN";
+        }
+        if chars[pos] == '(' {
+            paren_depth += 1;
+            if paren_depth > MAX_CTE_PAREN_DEPTH {
+                return "UNKNOWN";
+            }
+            let close = match find_matching_paren_chars(&chars, pos, end) {
+                Some(idx) => idx,
+                None => return "UNKNOWN",
+            };
+            let after = skip_ws_chars(&chars, close + 1, end);
+            if after < end {
+                let (trail_word, _) = read_word_upper_chars(&chars, after, end);
+                if !is_cte_paren_trailing_keyword(&trail_word) {
+                    return "UNKNOWN";
                 }
             }
-            token.clear();
+            pos += 1;
+            end = close;
+            continue;
         }
+
+        let (word, after_word) = read_word_upper_chars(&chars, pos, end);
+        if word.is_empty() {
+            return "UNKNOWN";
+        }
+        if word == "WITH" {
+            pos = match skip_cte_list_chars(&chars, after_word, end) {
+                Some(idx) => idx,
+                None => return "UNKNOWN",
+            };
+            continue;
+        }
+        return match word.as_str() {
+            "SELECT" | "TABLE" => "SELECT",
+            "INSERT" => "INSERT",
+            "UPDATE" => "UPDATE",
+            "DELETE" => "DELETE",
+            "MERGE" => "MERGE",
+            "REPLACE" => "REPLACE",
+            _ => "UNKNOWN",
+        };
     }
-    "SELECT"
 }
 
 const IDENT_PART: &str = r#"(?:[A-Za-z_][A-Za-z0-9_]*|"[^"]+"|`[^`]+`|\[[^\]]+\])"#;
@@ -477,6 +672,7 @@ fn pick_target(query: &str, verb: &str, tables: &[String]) -> String {
     let ident = ident_pattern();
     let pat = match verb {
         "INSERT" | "MERGE" => Some(format!(r"(?i)\bINTO\s+{}", ident)),
+        "REPLACE" => Some(format!(r"(?i)\bREPLACE\s+(?:INTO\s+)?{}", ident)),
         "UPDATE" => Some(format!(r"(?i)\bUPDATE\s+{}", ident)),
         "DELETE" => Some(format!(r"(?i)\bDELETE\s+FROM\s+{}", ident)),
         "DROP" | "TRUNCATE" | "ALTER" | "CREATE" | "RENAME" => Some(format!(
@@ -544,6 +740,13 @@ pub fn extract_sql_facets(sql_ctx: &Mapping) -> HashMap<String, Value> {
     } else {
         "UNKNOWN".to_string()
     };
+
+    // An unrecognized verb yields no reliable target/tables/functions: generic
+    // clause regexes (e.g. a bare `FROM`) would otherwise leak identifiers onto
+    // an UNKNOWN statement. Match the sibling UNKNOWN guard paths above.
+    if verb == "UNKNOWN" {
+        return unknown_sql_facets();
+    }
 
     let tables = extract_tables(&query, &verb);
     let functions = extract_functions(&query);
@@ -992,6 +1195,82 @@ mod tests {
             fv(&sql_facets("WITH x AS (SELECT 1) SELECT * FROM x"), "verb"),
             "SELECT"
         );
+    }
+
+    #[test]
+    fn sql_unknown_verb_returns_empty_facets() {
+        for q in [
+            "FROBNICATE FROM users",
+            "WITH x AS (SELECT 1 FROM users) FROBNICATE x",
+            "WITH x AS (SELECT 1 FROM users) (FROBNICATE x)",
+            "WITH x(a) AS (SELECT 1 FROM users) FROBNICATE x",
+            "WITH x AS (SELECT 1 FROM users) FROBNICATE SELECT * FROM secrets",
+            "WITH x AS (SELECT 1) (SELECT 1 FROM x) (DROP TABLE t)",
+            "WITH x AS (SELECT 1) (SELECT 1 FROM x) DROP TABLE t",
+            "WITH x AS (SELECT 1) (WITH y AS (SELECT 2) FROBNICATE y)",
+        ] {
+            let f = sql_facets(q);
+            assert_eq!(fv(&f, "verb"), "UNKNOWN", "query={}", q);
+            assert_eq!(fv(&f, "target"), "", "query={}", q);
+            assert_eq!(fv(&f, "tables"), "", "query={}", q);
+            assert_eq!(fv(&f, "functions"), "", "query={}", q);
+        }
+    }
+
+    #[test]
+    fn sql_cte_paren_nested_and_table_forms() {
+        for (q, verb, target) in [
+            ("WITH x AS (SELECT 1) SELECT(1) FROM x", "SELECT", "x"),
+            ("WITH x AS (SELECT 1) (SELECT 1 FROM x)", "SELECT", "x"),
+            ("WITH x AS (SELECT 1) ((SELECT 1 FROM x))", "SELECT", "x"),
+            (
+                "WITH x AS (SELECT 1), y AS (SELECT 2) (SELECT 1 FROM y)",
+                "SELECT",
+                "y",
+            ),
+            (
+                "WITH x AS (SELECT 1) (WITH y AS (SELECT 2) SELECT * FROM y)",
+                "SELECT",
+                "y",
+            ),
+            (
+                "WITH x AS (SELECT 1) (SELECT 1 FROM x) UNION ALL (SELECT 2)",
+                "SELECT",
+                "x",
+            ),
+            ("WITH x AS (SELECT ')') SELECT * FROM x", "SELECT", "x"),
+            (
+                "WITH x AS MATERIALIZED (SELECT 1) SELECT * FROM x",
+                "SELECT",
+                "x",
+            ),
+            (
+                "WITH RECURSIVE x(a) AS (SELECT 1) SELECT * FROM x",
+                "SELECT",
+                "x",
+            ),
+            ("WITH [a)] AS (SELECT 1) SELECT * FROM [a)]", "SELECT", "a)"),
+        ] {
+            let f = sql_facets(q);
+            assert_eq!(fv(&f, "verb"), verb, "query={}", q);
+            assert_eq!(fv(&f, "target"), target, "query={}", q);
+        }
+        // PostgreSQL `WITH ... TABLE x` maps verb to SELECT (target stays empty).
+        let t = sql_facets("WITH x AS (SELECT 1) TABLE x");
+        assert_eq!(fv(&t, "verb"), "SELECT");
+    }
+
+    #[test]
+    fn sql_replace_verb_and_target() {
+        for (q, target) in [
+            ("REPLACE INTO t SELECT * FROM src", "t"),
+            ("WITH x AS (SELECT 1) REPLACE INTO t SELECT * FROM x", "t"),
+            ("REPLACE t (a) VALUES (1)", "t"),
+        ] {
+            let f = sql_facets(q);
+            assert_eq!(fv(&f, "verb"), "REPLACE", "query={}", q);
+            assert_eq!(fv(&f, "target"), target, "query={}", q);
+        }
     }
 
     #[test]

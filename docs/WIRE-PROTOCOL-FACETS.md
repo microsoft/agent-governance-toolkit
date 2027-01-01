@@ -178,9 +178,9 @@ automatically inside policy evaluation.
 |------------|------------------|--------|
 | Python     | `agentmesh.governance.protocol_facets` | Shipped (#2553) |
 | Rust       | `agentmesh::protocol_facets` | Shipped (#2588) |
-| TypeScript | `@microsoft/agent-governance-sdk` → `protocol-facets` | Tracked in #2587 |
-| .NET       | `agent-governance-dotnet` → `AgentGovernance.Policy.ProtocolFacets` | Tracked in #2589 |
-| Go         | `agent-governance-golang` | Tracked in #2590 |
+| TypeScript | `@microsoft/agent-governance-sdk` → `protocol-facets` | Shipped |
+| .NET       | `agent-governance-dotnet` → `AgentGovernance.Policy.ProtocolFacets` | Shipped |
+| Go         | `agent-governance-golang` | Shipped |
 
 ### Rust usage
 

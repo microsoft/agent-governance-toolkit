@@ -155,6 +155,59 @@ public class ProtocolFacetsTests
         Assert.Equal("SELECT", Sql("WITH x AS (SELECT 1) SELECT * FROM x")["verb"]);
     }
 
+    [Theory]
+    [InlineData("FROBNICATE FROM users")]
+    [InlineData("WITH x AS (SELECT 1 FROM users) FROBNICATE x")]
+    [InlineData("WITH x AS (SELECT 1 FROM users) (FROBNICATE x)")]
+    [InlineData("WITH x(a) AS (SELECT 1 FROM users) FROBNICATE x")]
+    [InlineData("WITH x AS (SELECT 1 FROM users) FROBNICATE SELECT * FROM secrets")]
+    [InlineData("WITH x AS (SELECT 1) (SELECT 1 FROM x) (DROP TABLE t)")]
+    [InlineData("WITH x AS (SELECT 1) (SELECT 1 FROM x) DROP TABLE t")]
+    [InlineData("WITH x AS (SELECT 1) (WITH y AS (SELECT 2) FROBNICATE y)")]
+    public void Sql_UnknownVerbReturnsEmptyFacets(string query)
+    {
+        var f = Sql(query);
+        Assert.Equal("UNKNOWN", f["verb"]);
+        Assert.Equal(string.Empty, f["target"]);
+        Assert.Equal(string.Empty, f["tables"]);
+        Assert.Equal(string.Empty, f["functions"]);
+    }
+
+    [Theory]
+    [InlineData("WITH x AS (SELECT 1) SELECT(1) FROM x", "x")]
+    [InlineData("WITH x AS (SELECT 1) (SELECT 1 FROM x)", "x")]
+    [InlineData("WITH x AS (SELECT 1) ((SELECT 1 FROM x))", "x")]
+    [InlineData("WITH x AS (SELECT 1), y AS (SELECT 2) (SELECT 1 FROM y)", "y")]
+    [InlineData("WITH x AS (SELECT 1) (WITH y AS (SELECT 2) SELECT * FROM y)", "y")]
+    [InlineData("WITH x AS (SELECT 1) (SELECT 1 FROM x) UNION ALL (SELECT 2)", "x")]
+    [InlineData("WITH x AS (SELECT ')') SELECT * FROM x", "x")]
+    [InlineData("WITH x AS MATERIALIZED (SELECT 1) SELECT * FROM x", "x")]
+    [InlineData("WITH RECURSIVE x(a) AS (SELECT 1) SELECT * FROM x", "x")]
+    [InlineData("WITH [a)] AS (SELECT 1) SELECT * FROM [a)]", "a)")]
+    public void Sql_CteWithSelectParenAndNestedForms(string query, string expectedTarget)
+    {
+        var f = Sql(query);
+        Assert.Equal("SELECT", f["verb"]);
+        Assert.Equal(expectedTarget, f["target"]);
+    }
+
+    [Fact]
+    public void Sql_CteTableShorthandMapsToSelect()
+    {
+        Assert.Equal("SELECT", Sql("WITH x AS (SELECT 1) TABLE x")["verb"]);
+    }
+
+    [Theory]
+    [InlineData("REPLACE INTO t SELECT * FROM src", "t")]
+    [InlineData("WITH x AS (SELECT 1) REPLACE INTO t SELECT * FROM x", "t")]
+    [InlineData("REPLACE t (a) VALUES (1)", "t")]
+    public void Sql_ReplaceVerbAndTarget(string query, string expectedTarget)
+    {
+        var f = Sql(query);
+        Assert.Equal("REPLACE", f["verb"]);
+        Assert.Equal(expectedTarget, f["target"]);
+    }
+
     [Fact]
     public void Sql_InsertTargetIsWrittenObject()
     {
