@@ -190,10 +190,10 @@ var sqlFunctionDenylist = map[string]struct{}{
 const identPart = `(?:[A-Za-z_][A-Za-z0-9_]*|"[^"]+"|` + "`[^`]+`" + `|\[[^\]]+\])`
 
 var (
-	identPattern  = `(` + identPart + `(?:\.` + identPart + `)*)`
-	sqlFirstWord  = regexp.MustCompile(`^\s*([A-Za-z]+)`)
-	funcCallRe    = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
-	reCache       sync.Map // pattern string -> *regexp.Regexp
+	identPattern = `(` + identPart + `(?:\.` + identPart + `)*)`
+	sqlFirstWord = regexp.MustCompile(`^\s*([A-Za-z]+)`)
+	funcCallRe   = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s*\(`)
+	reCache      sync.Map // pattern string -> *regexp.Regexp
 )
 
 func reCompile(pat string) *regexp.Regexp {
@@ -250,6 +250,10 @@ func ExtractSQLFacets(sub map[string]any) map[string]any {
 		verb = surface
 	} else {
 		verb = "UNKNOWN"
+	}
+
+	if verb == "UNKNOWN" {
+		return unknownSQL()
 	}
 
 	tables := extractTables(query, verb)
@@ -360,65 +364,252 @@ func splitSQLStatements(sql string) []string {
 	return out
 }
 
-// detectCTEInnerVerb finds the first DML keyword at top-level paren depth in
-// a WITH-prefixed query. Falls back to SELECT.
-func detectCTEInnerVerb(query string) string {
-	depth := 0
-	var quote rune
-	var token strings.Builder
-	sawWith := false
-	// Iterate over runes (not bytes) so multi-byte UTF-8 sequences in
-	// identifiers or string literals can't be misinterpreted mid-rune.
-	runes := []rune(query)
-	for i := 0; i <= len(runes); i++ {
-		var c rune
-		if i < len(runes) {
-			c = runes[i]
-		} else {
-			c = ' '
-		}
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if c == '\'' || c == '"' || c == '`' {
-			quote = c
-			continue
-		}
-		if c == '(' {
-			depth++
-			token.Reset()
-			continue
-		}
-		if c == ')' {
-			if depth > 0 {
-				depth--
-			}
-			token.Reset()
-			continue
-		}
-		if unicode.IsLetter(c) || c == '_' {
-			token.WriteRune(c)
-			continue
-		}
-		if token.Len() > 0 {
-			if depth == 0 {
-				up := strings.ToUpper(token.String())
-				if !sawWith && up == "WITH" {
-					sawWith = true
-				} else {
-					switch up {
-					case "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE":
-						return up
-					}
-				}
-			}
-			token.Reset()
+const maxCTEParenDepth = 64
+
+var cteMainVerbs = map[string]struct{}{
+	"SELECT": {}, "INSERT": {}, "UPDATE": {}, "DELETE": {}, "MERGE": {}, "REPLACE": {},
+}
+
+var cteParenTrailingKeywords = map[string]struct{}{
+	"UNION": {}, "INTERSECT": {}, "EXCEPT": {}, "ORDER": {}, "LIMIT": {},
+	"OFFSET": {}, "FETCH": {}, "FOR": {}, "INTO": {}, "OPTION": {},
+}
+
+func skipWsRunes(r []rune, i, end int) int {
+	for i < end && unicode.IsSpace(r[i]) {
+		i++
+	}
+	return i
+}
+
+func readWordUpperRunes(r []rune, i, end int) (string, int) {
+	start := i
+	if i < end && (unicode.IsLetter(r[i]) || r[i] == '_') {
+		i++
+		for i < end && (unicode.IsLetter(r[i]) || unicode.IsDigit(r[i]) || r[i] == '_') {
+			i++
 		}
 	}
-	return "SELECT"
+	return strings.ToUpper(string(r[start:i])), i
+}
+
+func skipCTEIdentRunes(r []rune, i, end int) int {
+	if i >= end {
+		return -1
+	}
+	ch := r[i]
+	if ch == '"' || ch == '`' || ch == '\'' {
+		i++
+		for i < end {
+			if r[i] == ch {
+				if i+1 < end && r[i+1] == ch {
+					i += 2
+					continue
+				}
+				return i + 1
+			}
+			i++
+		}
+		return -1
+	}
+	if ch == '[' {
+		i++
+		for i < end {
+			if r[i] == ']' {
+				if i+1 < end && r[i+1] == ']' {
+					i += 2
+					continue
+				}
+				return i + 1
+			}
+			i++
+		}
+		return -1
+	}
+	if unicode.IsLetter(ch) || ch == '_' {
+		i++
+		for i < end && (unicode.IsLetter(r[i]) || unicode.IsDigit(r[i]) || r[i] == '_') {
+			i++
+		}
+		return i
+	}
+	return -1
+}
+
+func findMatchingParenRunes(r []rune, openIdx, end int) int {
+	depth := 0
+	i := openIdx
+	for i < end {
+		ch := r[i]
+		if ch == '\'' || ch == '"' || ch == '`' {
+			i++
+			for i < end {
+				if r[i] == ch {
+					if i+1 < end && r[i+1] == ch {
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+			if i >= end {
+				return -1
+			}
+			i++
+			continue
+		}
+		if ch == '[' {
+			i++
+			for i < end {
+				if r[i] == ']' {
+					if i+1 < end && r[i+1] == ']' {
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+			if i >= end {
+				return -1
+			}
+			i++
+			continue
+		}
+		if ch == '(' {
+			depth++
+		} else if ch == ')' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+		i++
+	}
+	return -1
+}
+
+func skipCTEListRunes(r []rune, start, end int) int {
+	pos := skipWsRunes(r, start, end)
+	maybeRec, afterRec := readWordUpperRunes(r, pos, end)
+	if maybeRec == "RECURSIVE" {
+		pos = skipWsRunes(r, afterRec, end)
+	}
+
+	for {
+		afterName := skipCTEIdentRunes(r, pos, end)
+		if afterName < 0 {
+			return -1
+		}
+		pos = skipWsRunes(r, afterName, end)
+
+		// Optional column list: cte_name(col1, col2, ...)
+		if pos < end && r[pos] == '(' {
+			colClose := findMatchingParenRunes(r, pos, end)
+			if colClose < 0 {
+				return -1
+			}
+			pos = skipWsRunes(r, colClose+1, end)
+		}
+
+		asWord, afterAs := readWordUpperRunes(r, pos, end)
+		if asWord != "AS" {
+			return -1
+		}
+		pos = skipWsRunes(r, afterAs, end)
+
+		// Optional [NOT] MATERIALIZED (PostgreSQL / SQLite)
+		modWord, afterMod := readWordUpperRunes(r, pos, end)
+		if modWord == "NOT" {
+			pos = skipWsRunes(r, afterMod, end)
+			matWord, afterMat := readWordUpperRunes(r, pos, end)
+			if matWord != "MATERIALIZED" {
+				return -1
+			}
+			pos = skipWsRunes(r, afterMat, end)
+		} else if modWord == "MATERIALIZED" {
+			pos = skipWsRunes(r, afterMod, end)
+		}
+
+		if pos >= end || r[pos] != '(' {
+			return -1
+		}
+		bodyClose := findMatchingParenRunes(r, pos, end)
+		if bodyClose < 0 {
+			return -1
+		}
+		pos = skipWsRunes(r, bodyClose+1, end)
+
+		if pos < end && r[pos] == ',' {
+			pos = skipWsRunes(r, pos+1, end)
+			continue
+		}
+		return pos
+	}
+}
+
+// detectCTEInnerVerb parses the CTE definition list in a WITH-prefixed query
+// to locate the main statement and classify its leading verb. Handles
+// `SELECT(...)`, parenthesized main queries (including nested `WITH` inside
+// them), `REPLACE`, and maps PostgreSQL `TABLE <name>` to `SELECT` (note:
+// target remains empty for bare `TABLE <name>` because clause regexes only
+// scan FROM/JOIN/INTO/UPDATE). Rejects stray trailing parenthesized groups
+// after a parenthesized main query and returns UNKNOWN if the header is
+// malformed or the main verb is unrecognized.
+func detectCTEInnerVerb(query string) string {
+	// Iterate over runes (not bytes) so multi-byte UTF-8 sequences in
+	// identifiers or string literals can't be misinterpreted mid-rune.
+	r := []rune(query)
+	pos := 0
+	end := len(r)
+	parenDepth := 0
+	for {
+		pos = skipWsRunes(r, pos, end)
+		if pos >= end {
+			return "UNKNOWN"
+		}
+		if r[pos] == '(' {
+			parenDepth++
+			if parenDepth > maxCTEParenDepth {
+				return "UNKNOWN"
+			}
+			closeIdx := findMatchingParenRunes(r, pos, end)
+			if closeIdx < 0 {
+				return "UNKNOWN"
+			}
+			after := skipWsRunes(r, closeIdx+1, end)
+			if after < end {
+				trailWord, _ := readWordUpperRunes(r, after, end)
+				if _, ok := cteParenTrailingKeywords[trailWord]; !ok {
+					return "UNKNOWN"
+				}
+			}
+			pos = pos + 1
+			end = closeIdx
+			continue
+		}
+
+		word, afterWord := readWordUpperRunes(r, pos, end)
+		if word == "" {
+			return "UNKNOWN"
+		}
+		if word == "WITH" {
+			nextPos := skipCTEListRunes(r, afterWord, end)
+			if nextPos < 0 {
+				return "UNKNOWN"
+			}
+			pos = nextPos
+			continue
+		}
+		if word == "TABLE" {
+			return "SELECT"
+		}
+		if _, ok := cteMainVerbs[word]; ok {
+			return word
+		}
+		return "UNKNOWN"
+	}
 }
 
 func extractTables(query string, verb string) []string {
@@ -486,6 +677,8 @@ func pickTarget(query, verb string, tables []string) string {
 	switch verb {
 	case "INSERT":
 		pat = `\bINSERT\s+` + insertMods + `(?:INTO\s+)?` + identPattern
+	case "REPLACE":
+		pat = `\bREPLACE\s+(?:INTO\s+)?` + identPattern
 	case "MERGE":
 		pat = `\bINTO\s+` + identPattern
 	case "UPDATE":

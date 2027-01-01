@@ -212,6 +212,57 @@ describe('extractSqlFacets', () => {
     expect(f.verb).toBe('SELECT');
   });
 
+  it('returns all-empty UNKNOWN facets for CTE with unknown terminating verb or stray trailing parens', () => {
+    for (const query of [
+      'WITH x AS (SELECT 1 FROM users) FROBNICATE x',
+      'WITH x AS (SELECT 1 FROM users) (FROBNICATE x)',
+      'WITH x(a) AS (SELECT 1 FROM users) FROBNICATE x',
+      'WITH x AS (SELECT 1 FROM users) FROBNICATE SELECT * FROM secrets',
+      'WITH x AS (SELECT 1) (SELECT 1 FROM x) (DROP TABLE t)',
+      'WITH x AS (SELECT 1) (SELECT 1 FROM x) DROP TABLE t',
+      'WITH x AS (SELECT 1) (WITH y AS (SELECT 2) FROBNICATE y)',
+    ]) {
+      expect(extractSqlFacets({ query })).toEqual({
+        verb: 'UNKNOWN',
+        target: '',
+        tables: '',
+        functions: '',
+      });
+    }
+  });
+
+  it('classifies SELECT(, parenthesized, nested WITH, and TABLE CTE forms as SELECT', () => {
+    for (const [query, target] of [
+      ['WITH x AS (SELECT 1) SELECT(1) FROM x', 'x'],
+      ['WITH x AS (SELECT 1) (SELECT 1 FROM x)', 'x'],
+      ['WITH x AS (SELECT 1) ((SELECT 1 FROM x))', 'x'],
+      ['WITH x AS (SELECT 1), y AS (SELECT 2) (SELECT 1 FROM y)', 'y'],
+      ['WITH x AS (SELECT 1) (WITH y AS (SELECT 2) SELECT * FROM y)', 'y'],
+      ['WITH x AS (SELECT 1) (SELECT 1 FROM x) UNION ALL (SELECT 2)', 'x'],
+      ["WITH x AS (SELECT ')') SELECT * FROM x", 'x'],
+      ['WITH x AS MATERIALIZED (SELECT 1) SELECT * FROM x', 'x'],
+      ['WITH RECURSIVE x(a) AS (SELECT 1) SELECT * FROM x', 'x'],
+      ['WITH [a)] AS (SELECT 1) SELECT * FROM [a)]', 'a)'],
+    ] as const) {
+      const f = extractSqlFacets({ query });
+      expect(f.verb).toBe('SELECT');
+      expect(f.target).toBe(target);
+    }
+    expect(extractSqlFacets({ query: 'WITH x AS (SELECT 1) TABLE x' }).verb).toBe('SELECT');
+  });
+
+  it('classifies REPLACE verb and targets the written table (with and without CTE)', () => {
+    for (const [query, target] of [
+      ['REPLACE INTO t SELECT * FROM src', 't'],
+      ['WITH x AS (SELECT 1) REPLACE INTO t SELECT * FROM x', 't'],
+      ['REPLACE t (a) VALUES (1)', 't'],
+    ] as const) {
+      const f = extractSqlFacets({ query });
+      expect(f.verb).toBe('REPLACE');
+      expect(f.target).toBe(target);
+    }
+  });
+
   it('INSERT INTO target SELECT FROM src → target is written object', () => {
     const f = extractSqlFacets({
       query: 'INSERT INTO protected SELECT * FROM source',

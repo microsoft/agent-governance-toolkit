@@ -259,6 +259,69 @@ func TestSQL_StripsQuoting(t *testing.T) {
 	}
 }
 
+func TestSQL_UnknownVerbReturnsEmptyFacets(t *testing.T) {
+	cases := []string{
+		"FROBNICATE FROM users",
+		"WITH x AS (SELECT 1 FROM users) FROBNICATE x",
+		"WITH x AS (SELECT 1 FROM users) (FROBNICATE x)",
+		"WITH x(a) AS (SELECT 1 FROM users) FROBNICATE x",
+		"WITH x AS (SELECT 1 FROM users) FROBNICATE SELECT * FROM secrets",
+		"WITH x AS (SELECT 1) (SELECT 1 FROM x) (DROP TABLE t)",
+		"WITH x AS (SELECT 1) (SELECT 1 FROM x) DROP TABLE t",
+		"WITH x AS (SELECT 1) (WITH y AS (SELECT 2) FROBNICATE y)",
+	}
+	for _, q := range cases {
+		f := sql(q)
+		if f["verb"] != "UNKNOWN" || f["target"] != "" || f["tables"] != "" || f["functions"] != "" {
+			t.Errorf("%s: expected empty UNKNOWN facets, got %+v", q, f)
+		}
+	}
+}
+
+func TestSQL_CTEWithSelectParenForms(t *testing.T) {
+	cases := []struct {
+		q      string
+		target string
+	}{
+		{"WITH x AS (SELECT 1) SELECT(1) FROM x", "x"},
+		{"WITH x AS (SELECT 1) (SELECT 1 FROM x)", "x"},
+		{"WITH x AS (SELECT 1) ((SELECT 1 FROM x))", "x"},
+		{"WITH x AS (SELECT 1), y AS (SELECT 2) (SELECT 1 FROM y)", "y"},
+		{"WITH x AS (SELECT 1) (WITH y AS (SELECT 2) SELECT * FROM y)", "y"},
+		{"WITH x AS (SELECT 1) (SELECT 1 FROM x) UNION ALL (SELECT 2)", "x"},
+		{"WITH x AS (SELECT ')') SELECT * FROM x", "x"},
+		{"WITH x AS MATERIALIZED (SELECT 1) SELECT * FROM x", "x"},
+		{"WITH RECURSIVE x(a) AS (SELECT 1) SELECT * FROM x", "x"},
+		{"WITH [a)] AS (SELECT 1) SELECT * FROM [a)]", "a)"},
+	}
+	for _, c := range cases {
+		f := sql(c.q)
+		if f["verb"] != "SELECT" || f["target"] != c.target {
+			t.Errorf("%s: got %+v, want verb=SELECT target=%s", c.q, f, c.target)
+		}
+	}
+	if f := sql("WITH x AS (SELECT 1) TABLE x"); f["verb"] != "SELECT" {
+		t.Errorf("WITH ... TABLE x: got %+v, want verb=SELECT", f)
+	}
+}
+
+func TestSQL_ReplaceVerbAndTarget(t *testing.T) {
+	cases := []struct {
+		q      string
+		target string
+	}{
+		{"REPLACE INTO t SELECT * FROM src", "t"},
+		{"WITH x AS (SELECT 1) REPLACE INTO t SELECT * FROM x", "t"},
+		{"REPLACE t (a) VALUES (1)", "t"},
+	}
+	for _, c := range cases {
+		f := sql(c.q)
+		if f["verb"] != "REPLACE" || f["target"] != c.target {
+			t.Errorf("%s: got %+v, want verb=REPLACE target=%s", c.q, f, c.target)
+		}
+	}
+}
+
 // ── K8s ──────────────────────────────────────────────────────────────────────
 
 func k8s(method, path string) map[string]any {

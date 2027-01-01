@@ -231,61 +231,226 @@ function splitSqlStatements(sql: string): string[] {
 }
 
 /**
- * For a CTE-prefixed query (`WITH ... AS (...) <verb> ...`), find the first
- * DML keyword that appears at top-level paren depth (i.e. not inside a CTE
- * body or subquery). Falls back to SELECT because every CTE must terminate
- * in one of SELECT/INSERT/UPDATE/DELETE/MERGE.
+ * Maximum paren-unwrapping depth when inspecting a parenthesized main query
+ * after a CTE list (bounds worst-case scanning time on adversarial input).
  */
-function detectCteInnerVerb(query: string): string {
-  const candidates = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE']);
-  let depth = 0;
-  let quote: '' | "'" | '"' | '`' = '';
-  let token = '';
-  let sawFirstWord = false;
-  for (let i = 0; i <= query.length; i++) {
-    const ch = i < query.length ? query[i] : ' ';
-    if (quote) {
-      if (ch === quote) {
-        if (query[i + 1] === quote) {
-          i++;
-        } else {
-          quote = '';
+const MAX_CTE_PAREN_DEPTH = 64;
+
+const CTE_MAIN_VERBS: ReadonlySet<string> = new Set([
+  'SELECT',
+  'INSERT',
+  'UPDATE',
+  'DELETE',
+  'MERGE',
+  'REPLACE',
+]);
+
+const CTE_PAREN_TRAILING_KEYWORDS: ReadonlySet<string> = new Set([
+  'UNION',
+  'INTERSECT',
+  'EXCEPT',
+  'ORDER',
+  'LIMIT',
+  'OFFSET',
+  'FETCH',
+  'FOR',
+  'INTO',
+  'OPTION',
+]);
+
+function skipWs(s: string, i: number, end: number): number {
+  while (i < end && /\s/.test(s[i])) i++;
+  return i;
+}
+
+function readWordUpper(s: string, i: number, end: number): [string, number] {
+  const start = i;
+  if (i < end && /[A-Za-z_]/.test(s[i])) {
+    i++;
+    while (i < end && /[A-Za-z0-9_]/.test(s[i])) i++;
+  }
+  return [s.slice(start, i).toUpperCase(), i];
+}
+
+function skipCteIdent(s: string, i: number, end: number): number {
+  if (i >= end) return -1;
+  const ch = s[i];
+  if (ch === '"' || ch === '`' || ch === "'") {
+    i++;
+    while (i < end) {
+      if (s[i] === ch) {
+        if (i + 1 < end && s[i + 1] === ch) {
+          i += 2;
+          continue;
         }
+        return i + 1;
       }
+      i++;
+    }
+    return -1;
+  }
+  if (ch === '[') {
+    i++;
+    while (i < end) {
+      if (s[i] === ']') {
+        if (i + 1 < end && s[i + 1] === ']') {
+          i += 2;
+          continue;
+        }
+        return i + 1;
+      }
+      i++;
+    }
+    return -1;
+  }
+  if (/[A-Za-z_]/.test(ch)) {
+    i++;
+    while (i < end && /[A-Za-z0-9_]/.test(s[i])) i++;
+    return i;
+  }
+  return -1;
+}
+
+function findMatchingParen(s: string, openIdx: number, end: number): number {
+  let depth = 0;
+  let i = openIdx;
+  while (i < end) {
+    const ch = s[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i++;
+      while (i < end) {
+        if (s[i] === ch) {
+          if (i + 1 < end && s[i + 1] === ch) {
+            i += 2;
+            continue;
+          }
+          break;
+        }
+        i++;
+      }
+      if (i >= end) return -1;
+      i++;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      quote = ch as '"' | "'" | '`';
+    if (ch === '[') {
+      i++;
+      while (i < end) {
+        if (s[i] === ']') {
+          if (i + 1 < end && s[i + 1] === ']') {
+            i += 2;
+            continue;
+          }
+          break;
+        }
+        i++;
+      }
+      if (i >= end) return -1;
+      i++;
       continue;
     }
     if (ch === '(') {
       depth++;
-      token = '';
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function skipCteList(s: string, start: number, end: number): number {
+  let pos = skipWs(s, start, end);
+  const [maybeRec, afterRec] = readWordUpper(s, pos, end);
+  if (maybeRec === 'RECURSIVE') {
+    pos = skipWs(s, afterRec, end);
+  }
+
+  while (true) {
+    const afterName = skipCteIdent(s, pos, end);
+    if (afterName < 0) return -1;
+    pos = skipWs(s, afterName, end);
+
+    // Optional column list: cte_name(col1, col2, ...)
+    if (pos < end && s[pos] === '(') {
+      const colClose = findMatchingParen(s, pos, end);
+      if (colClose < 0) return -1;
+      pos = skipWs(s, colClose + 1, end);
+    }
+
+    const [asWord, afterAs] = readWordUpper(s, pos, end);
+    if (asWord !== 'AS') return -1;
+    pos = skipWs(s, afterAs, end);
+
+    // Optional [NOT] MATERIALIZED (PostgreSQL / SQLite)
+    const [modWord, afterMod] = readWordUpper(s, pos, end);
+    if (modWord === 'NOT') {
+      pos = skipWs(s, afterMod, end);
+      const [matWord, afterMat] = readWordUpper(s, pos, end);
+      if (matWord !== 'MATERIALIZED') return -1;
+      pos = skipWs(s, afterMat, end);
+    } else if (modWord === 'MATERIALIZED') {
+      pos = skipWs(s, afterMod, end);
+    }
+
+    if (pos >= end || s[pos] !== '(') return -1;
+    const bodyClose = findMatchingParen(s, pos, end);
+    if (bodyClose < 0) return -1;
+    pos = skipWs(s, bodyClose + 1, end);
+
+    if (pos < end && s[pos] === ',') {
+      pos = skipWs(s, pos + 1, end);
       continue;
     }
-    if (ch === ')') {
-      depth = Math.max(0, depth - 1);
-      token = '';
-      continue;
-    }
-    if (/[A-Za-z_]/.test(ch)) {
-      token += ch;
-      continue;
-    }
-    if (token) {
-      if (depth === 0) {
-        const up = token.toUpperCase();
-        // Skip the leading WITH itself.
-        if (!sawFirstWord && up === 'WITH') {
-          sawFirstWord = true;
-        } else if (candidates.has(up)) {
-          return up;
+    return pos;
+  }
+}
+
+/**
+ * For a CTE-prefixed query (`WITH [RECURSIVE] <cte>, ... <main>`), parse the
+ * CTE definition list to locate the start of the main statement and classify
+ * its leading verb. Handles `SELECT(...)`, parenthesized main queries (and
+ * nested `WITH` inside them), `REPLACE`, and maps PostgreSQL `TABLE <name>`
+ * to `SELECT` (note: `target` remains empty for bare `TABLE <name>` because
+ * clause regexes only scan `FROM`/`JOIN`/`INTO`/`UPDATE`). Rejects stray
+ * trailing parenthesized groups after a parenthesized main query and returns
+ * `'UNKNOWN'` when the header is malformed or the main verb is unrecognized.
+ */
+function detectCteInnerVerb(query: string): string {
+  let pos = 0;
+  let end = query.length;
+  let parenDepth = 0;
+  while (true) {
+    pos = skipWs(query, pos, end);
+    if (pos >= end) return 'UNKNOWN';
+    if (query[pos] === '(') {
+      parenDepth++;
+      if (parenDepth > MAX_CTE_PAREN_DEPTH) return 'UNKNOWN';
+      const close = findMatchingParen(query, pos, end);
+      if (close < 0) return 'UNKNOWN';
+      const after = skipWs(query, close + 1, end);
+      if (after < end) {
+        const [trailWord] = readWordUpper(query, after, end);
+        if (!CTE_PAREN_TRAILING_KEYWORDS.has(trailWord)) {
+          return 'UNKNOWN';
         }
       }
-      token = '';
+      pos = pos + 1;
+      end = close;
+      continue;
     }
+
+    const [word, afterWord] = readWordUpper(query, pos, end);
+    if (!word) return 'UNKNOWN';
+    if (word === 'WITH') {
+      const nextPos = skipCteList(query, afterWord, end);
+      if (nextPos < 0) return 'UNKNOWN';
+      pos = nextPos;
+      continue;
+    }
+    if (word === 'TABLE') return 'SELECT';
+    return CTE_MAIN_VERBS.has(word) ? word : 'UNKNOWN';
   }
-  return 'SELECT';
 }
 
 /**
@@ -299,6 +464,9 @@ function pickTarget(query: string, verb: string, tables: string[]): string {
     case 'INSERT':
     case 'MERGE':
       m = query.match(new RegExp(`\\bINTO\\s+${IDENT}`, 'i'));
+      break;
+    case 'REPLACE':
+      m = query.match(new RegExp(`\\bREPLACE\\s+(?:INTO\\s+)?${IDENT}`, 'i'));
       break;
     case 'UPDATE':
       m = query.match(new RegExp(`\\bUPDATE\\s+${IDENT}`, 'i'));

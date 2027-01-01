@@ -232,6 +232,12 @@ public static partial class ProtocolFacets
             ? DetectCteInnerVerb(query)
             : SqlKnownVerbs.Contains(surface) ? surface : "UNKNOWN";
 
+        // An unrecognized verb yields no reliable target/tables/functions:
+        // generic clause regexes (e.g. a bare `FROM`) would otherwise leak
+        // identifiers onto an UNKNOWN statement. Match the sibling UNKNOWN
+        // guard paths above.
+        if (verb == "UNKNOWN") return UnknownSqlFacets();
+
         var tables = ExtractTables(query, verb);
         var functions = ExtractFunctions(query);
         var target = PickTarget(query, verb, tables);
@@ -363,53 +369,254 @@ public static partial class ProtocolFacets
         return result;
     }
 
+    private const int MaxCteParenDepth = 64;
+
+    private static readonly HashSet<string> CteMainVerbs = new(StringComparer.Ordinal)
+    {
+        "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE",
+    };
+
+    private static readonly HashSet<string> CteParenTrailingKeywords = new(StringComparer.Ordinal)
+    {
+        "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT",
+        "OFFSET", "FETCH", "FOR", "INTO", "OPTION",
+    };
+
+    private static int SkipWs(string s, int i, int end)
+    {
+        while (i < end && char.IsWhiteSpace(s[i])) i++;
+        return i;
+    }
+
+    private static (string Word, int Next) ReadWordUpper(string s, int i, int end)
+    {
+        int start = i;
+        if (i < end && (char.IsAsciiLetter(s[i]) || s[i] == '_'))
+        {
+            i++;
+            while (i < end && (char.IsAsciiLetterOrDigit(s[i]) || s[i] == '_')) i++;
+        }
+        return (s.Substring(start, i - start).ToUpperInvariant(), i);
+    }
+
+    private static int SkipCteIdent(string s, int i, int end)
+    {
+        if (i >= end) return -1;
+        char ch = s[i];
+        if (ch is '"' or '`' or '\'')
+        {
+            i++;
+            while (i < end)
+            {
+                if (s[i] == ch)
+                {
+                    if (i + 1 < end && s[i + 1] == ch)
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    return i + 1;
+                }
+                i++;
+            }
+            return -1;
+        }
+        if (ch == '[')
+        {
+            i++;
+            while (i < end)
+            {
+                if (s[i] == ']')
+                {
+                    if (i + 1 < end && s[i + 1] == ']')
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    return i + 1;
+                }
+                i++;
+            }
+            return -1;
+        }
+        if (char.IsAsciiLetter(ch) || ch == '_')
+        {
+            i++;
+            while (i < end && (char.IsAsciiLetterOrDigit(s[i]) || s[i] == '_')) i++;
+            return i;
+        }
+        return -1;
+    }
+
+    private static int FindMatchingParen(string s, int openIdx, int end)
+    {
+        int depth = 0;
+        int i = openIdx;
+        while (i < end)
+        {
+            char ch = s[i];
+            if (ch is '\'' or '"' or '`')
+            {
+                i++;
+                while (i < end)
+                {
+                    if (s[i] == ch)
+                    {
+                        if (i + 1 < end && s[i + 1] == ch)
+                        {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i++;
+                }
+                if (i >= end) return -1;
+                i++;
+                continue;
+            }
+            if (ch == '[')
+            {
+                i++;
+                while (i < end)
+                {
+                    if (s[i] == ']')
+                    {
+                        if (i + 1 < end && s[i + 1] == ']')
+                        {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i++;
+                }
+                if (i >= end) return -1;
+                i++;
+                continue;
+            }
+            if (ch == '(')
+            {
+                depth++;
+            }
+            else if (ch == ')')
+            {
+                depth--;
+                if (depth == 0) return i;
+            }
+            i++;
+        }
+        return -1;
+    }
+
+    private static int SkipCteList(string s, int start, int end)
+    {
+        int pos = SkipWs(s, start, end);
+        var (maybeRec, afterRec) = ReadWordUpper(s, pos, end);
+        if (maybeRec == "RECURSIVE")
+        {
+            pos = SkipWs(s, afterRec, end);
+        }
+
+        while (true)
+        {
+            int afterName = SkipCteIdent(s, pos, end);
+            if (afterName < 0) return -1;
+            pos = SkipWs(s, afterName, end);
+
+            // Optional column list: cte_name(col1, col2, ...)
+            if (pos < end && s[pos] == '(')
+            {
+                int colClose = FindMatchingParen(s, pos, end);
+                if (colClose < 0) return -1;
+                pos = SkipWs(s, colClose + 1, end);
+            }
+
+            var (asWord, afterAs) = ReadWordUpper(s, pos, end);
+            if (asWord != "AS") return -1;
+            pos = SkipWs(s, afterAs, end);
+
+            // Optional [NOT] MATERIALIZED (PostgreSQL / SQLite)
+            var (modWord, afterMod) = ReadWordUpper(s, pos, end);
+            if (modWord == "NOT")
+            {
+                pos = SkipWs(s, afterMod, end);
+                var (matWord, afterMat) = ReadWordUpper(s, pos, end);
+                if (matWord != "MATERIALIZED") return -1;
+                pos = SkipWs(s, afterMat, end);
+            }
+            else if (modWord == "MATERIALIZED")
+            {
+                pos = SkipWs(s, afterMod, end);
+            }
+
+            if (pos >= end || s[pos] != '(') return -1;
+            int bodyClose = FindMatchingParen(s, pos, end);
+            if (bodyClose < 0) return -1;
+            pos = SkipWs(s, bodyClose + 1, end);
+
+            if (pos < end && s[pos] == ',')
+            {
+                pos = SkipWs(s, pos + 1, end);
+                continue;
+            }
+            return pos;
+        }
+    }
+
     /// <summary>
-    /// For a <c>WITH ... &lt;verb&gt; ...</c> query, find the first DML
-    /// keyword at top-level paren depth (i.e. outside any CTE body or
-    /// subquery). Falls back to SELECT.
+    /// For a <c>WITH [RECURSIVE] &lt;cte&gt;, ... &lt;main&gt;</c> query, parse
+    /// the CTE definition list to locate the start of the main statement and
+    /// classify its leading verb. Handles <c>SELECT(...)</c>, parenthesized
+    /// main queries (including nested <c>WITH</c> inside them), <c>REPLACE</c>,
+    /// and maps PostgreSQL <c>TABLE &lt;name&gt;</c> to <c>SELECT</c> (note:
+    /// <c>target</c> remains empty for bare <c>TABLE &lt;name&gt;</c> because
+    /// clause regexes only scan <c>FROM</c>/<c>JOIN</c>/<c>INTO</c>/<c>UPDATE</c>).
+    /// Rejects stray trailing parenthesized groups after a parenthesized main
+    /// query and returns <c>UNKNOWN</c> when the header is malformed or the
+    /// main verb is unrecognized.
     /// </summary>
     private static string DetectCteInnerVerb(string query)
     {
-        int depth = 0;
-        char quote = '\0';
-        var token = new System.Text.StringBuilder();
-        bool sawWith = false;
-
-        for (int i = 0; i <= query.Length; i++)
+        int pos = 0;
+        int end = query.Length;
+        int parenDepth = 0;
+        while (true)
         {
-            char c = i < query.Length ? query[i] : ' ';
-            if (quote != '\0')
+            pos = SkipWs(query, pos, end);
+            if (pos >= end) return "UNKNOWN";
+            if (query[pos] == '(')
             {
-                if (c == quote) quote = '\0';
-                continue;
-            }
-            if (c == '\'' || c == '"' || c == '`')
-            {
-                quote = c;
-                continue;
-            }
-            if (c == '(') { depth++; token.Clear(); continue; }
-            if (c == ')') { depth = Math.Max(0, depth - 1); token.Clear(); continue; }
-            if (char.IsAsciiLetter(c) || c == '_')
-            {
-                token.Append(c);
-                continue;
-            }
-            if (token.Length > 0)
-            {
-                if (depth == 0)
+                parenDepth++;
+                if (parenDepth > MaxCteParenDepth) return "UNKNOWN";
+                int close = FindMatchingParen(query, pos, end);
+                if (close < 0) return "UNKNOWN";
+                int after = SkipWs(query, close + 1, end);
+                if (after < end)
                 {
-                    var up = token.ToString().ToUpperInvariant();
-                    if (!sawWith && up == "WITH") { sawWith = true; }
-                    else if (up is "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "MERGE")
+                    var (trailWord, _) = ReadWordUpper(query, after, end);
+                    if (!CteParenTrailingKeywords.Contains(trailWord))
                     {
-                        return up;
+                        return "UNKNOWN";
                     }
                 }
-                token.Clear();
+                pos = pos + 1;
+                end = close;
+                continue;
             }
+
+            var (word, afterWord) = ReadWordUpper(query, pos, end);
+            if (word.Length == 0) return "UNKNOWN";
+            if (word == "WITH")
+            {
+                int nextPos = SkipCteList(query, afterWord, end);
+                if (nextPos < 0) return "UNKNOWN";
+                pos = nextPos;
+                continue;
+            }
+            if (word == "TABLE") return "SELECT";
+            return CteMainVerbs.Contains(word) ? word : "UNKNOWN";
         }
-        return "SELECT";
     }
 
     private static List<string> ExtractTables(string query, string verb)
@@ -460,6 +667,7 @@ public static partial class ProtocolFacets
         string? pattern = verb switch
         {
             "INSERT" or "MERGE" => @"\bINTO\s+" + Ident,
+            "REPLACE" => @"\bREPLACE\s+(?:INTO\s+)?" + Ident,
             "UPDATE" => @"\bUPDATE\s+" + Ident,
             "DELETE" => @"\bDELETE\s+FROM\s+" + Ident,
             "DROP" or "TRUNCATE" or "ALTER" or "CREATE" or "RENAME" =>
