@@ -120,9 +120,56 @@ impl PolicyDispatcher for EngineRoutingPolicyDispatcher {
     ) -> Result<JsonValue, RuntimeError> {
         match invocation {
             agent_control_spec::PreparedPolicyInvocation::Rego(_) => self.rego.evaluate(invocation),
-            agent_control_spec::PreparedPolicyInvocation::Cedar(_) => {
+            agent_control_spec::PreparedPolicyInvocation::Cedar(cedar) => {
+                // Upstream 0.4.0-beta.1 reads top-level `snapshot.agent.id`
+                // before `snapshot.envelope.agent.id`. Whenever an AGT host
+                // `envelope` key is present, require it to be a JSON object and
+                // reject any top-level `agent.id` that does not match
+                // `envelope.agent.id` so hook body metadata cannot override or
+                // supply a principal when the envelope owns host identity.
+                if let Some(snapshot) = cedar.input.get("snapshot").and_then(JsonValue::as_object) {
+                    if let Some(envelope_value) = snapshot.get("envelope") {
+                        let Some(envelope) = envelope_value.as_object() else {
+                            return Err(RuntimeError::PolicyInvocationFailed(
+                                "snapshot envelope must be a JSON object".to_string(),
+                            ));
+                        };
+                        let body_id = snapshot
+                            .get("agent")
+                            .and_then(JsonValue::as_object)
+                            .and_then(|agent| agent.get("id"))
+                            .and_then(JsonValue::as_str);
+                        let host_id = envelope
+                            .get("agent")
+                            .and_then(JsonValue::as_object)
+                            .and_then(|agent| agent.get("id"))
+                            .and_then(JsonValue::as_str);
+                        if let Some(body) = body_id {
+                            if host_id != Some(body) {
+                                return Err(RuntimeError::PolicyInvocationFailed(
+                                    "snapshot agent.id does not match envelope.agent.id"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 self.cedar.evaluate(invocation)
             }
+            other => Err(RuntimeError::PolicyInvocationFailed(format!(
+                "default policy dispatcher supports only Rego and Cedar policies; got '{}'",
+                other.engine_type()
+            ))),
+        }
+    }
+
+    fn warm(
+        &self,
+        invocation: &agent_control_spec::PreparedPolicyInvocation,
+    ) -> Result<(), RuntimeError> {
+        match invocation {
+            agent_control_spec::PreparedPolicyInvocation::Rego(_) => self.rego.warm(invocation),
+            agent_control_spec::PreparedPolicyInvocation::Cedar(_) => self.cedar.warm(invocation),
             other => Err(RuntimeError::PolicyInvocationFailed(format!(
                 "default policy dispatcher supports only Rego and Cedar policies; got '{}'",
                 other.engine_type()
@@ -231,7 +278,7 @@ fn is_blocked_fetch_ip(ip: std::net::IpAddr) -> bool {
 /// Other names are not resolved here. A name that resolves into a blocked
 /// range, and DNS rebinding between this check and the connect, need a
 /// resolution-time check inside the fetcher, which `agent-control-spec`
-/// 0.4.0-alpha.3 does not expose (upstream issue #20).
+/// 0.4.0-beta.2 does not expose (upstream issue #20).
 fn is_blocked_fetch_name(domain: &str) -> bool {
     let name = domain.trim_end_matches('.').to_ascii_lowercase();
     name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local")

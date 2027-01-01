@@ -100,9 +100,11 @@ floor. AGT's policy-engine core, host SDK and their Rust consumers now declare
 1.89 as well. The lockfiles select age-compliant `granit-parser` 1.2.1 and
 `encoding_rs` 0.8.35.
 
-The registry dependency is now `agent-control-spec 0.4.0-alpha.4`, which
-includes the upstream `serde-saphyr` migration. The three consumer lockfiles
-no longer contain the engine's `serde_yaml` and `unsafe-libyaml` dependencies.
+The registry dependency is now `agent-control-spec 0.4.0-beta.2` (paired with
+`agent-hooks-sdk 0.1.0-beta.3`), which brings `serde-saphyr` 2.2.0 and
+`granit-parser` 2.2.0 for the upstream engine alongside AGT's pinned
+`serde-saphyr` 1.2.0. The consumer lockfiles no longer contain the engine's
+`serde_yaml` and `unsafe-libyaml` dependencies.
 
 AGT consumes the published engine through exact registry pins. Release the
 versioned compatibility shim before its host SDK and dependent Rust packages.

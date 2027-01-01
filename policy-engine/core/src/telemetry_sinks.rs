@@ -8,17 +8,15 @@
 //! here. They implement the ACS trait, so this is an additive layer rather
 //! than a redefinition of the policy plane contract.
 //!
-//! Two deltas against the embedded engine. The ACS trait has no
+//! One delta against the embedded engine. The ACS trait has no
 //! `force_flush`, so `StdoutJsonTelemetrySink` keeps it as an inherent
 //! method and `MultiSink` no longer fans a flush out through
 //! `dyn TelemetrySink`. Nothing in AGT called it through the trait.
-//! The upstream `wire::telemetry_event_json` helper lowercases Rust debug
-//! names rather than preserving the agent-hooks wire names for points and
-//! evaluate-only mode. Keep this compatibility projection until those
-//! representations agree.
+//! `TelemetryEventExt::to_json` delegates to upstream
+//! `agent_control_spec::wire::telemetry_event_json`, which emits exact
+//! agent-hooks wire names (`pre_tool_call`, `evaluate_only`).
 
 use agent_control_spec::telemetry::{TelemetryEvent, TelemetrySink};
-use agent_control_spec::EnforcementMode;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
@@ -31,24 +29,7 @@ pub trait TelemetryEventExt {
 
 impl TelemetryEventExt for TelemetryEvent {
     fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "event_type": self.event_type.as_str(),
-            "intervention_point": self.intervention_point.as_str(),
-            "decision": self.decision.map(|decision| decision.as_str()),
-            "reason_code": self.reason_code,
-            "error_class": self.error_class,
-            "policy_id": self.policy_id,
-            "annotators": self.annotators,
-            "enforcement_mode": self.enforcement_mode.map(|mode| match mode {
-                EnforcementMode::Enforce => "enforce",
-                EnforcementMode::EvaluateOnly => "evaluate_only",
-            }),
-            "duration_ms": self.duration_ms,
-            "evidence_artefact": self.evidence_artefact,
-            "evidence_verification_pointer_keys": self.evidence_verification_pointer_keys,
-            "action_identity": self.action_identity,
-            "metadata": self.metadata,
-        })
+        agent_control_spec::wire::telemetry_event_json(self)
     }
 }
 

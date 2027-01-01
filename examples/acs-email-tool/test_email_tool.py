@@ -39,6 +39,7 @@ def test_policy_transforms_tracking_token() -> None:
         )
     )
     assert verdict["decision"] == "transform"
+    assert verdict["transform"]["path"] == "$target.body"
     assert verdict["transform"]["value"] == "Tracking token: [REDACTED]"
 
 

@@ -36,7 +36,7 @@ class EmailPolicy:
                 "reason": "tracking_token_redacted",
                 "message": "Tracking token redacted before tool execution.",
                 "transform": {
-                    "path": "$policy_target.body",
+                    "path": "$target.body",
                     "value": redacted,
                 },
             }

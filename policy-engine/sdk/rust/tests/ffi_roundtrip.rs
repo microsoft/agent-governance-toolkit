@@ -139,7 +139,7 @@ unsafe extern "C" fn policy_callback(
             "reason": "account_number_redacted",
             "message": "Account number was redacted before continuing.",
             "transform": {
-                "path": "$policy_target.text",
+                "path": "$target.text",
                 "value": "Please summarize account [REDACTED]."
             },
             "evidence": {
@@ -174,7 +174,22 @@ unsafe extern "C" fn null_transform_policy_callback(
     CString::new(
         json!({
             "decision": "transform",
-            "transform": {"path": "$policy_target", "value": null}
+            "transform": {"path": "$target", "value": null}
+        })
+        .to_string(),
+    )
+    .expect("JSON contains no NUL")
+    .into_raw()
+}
+
+unsafe extern "C" fn legacy_policy_target_transform_callback(
+    _prepared_invocation_json: *const c_char,
+    _user_data: *mut c_void,
+) -> *mut c_char {
+    CString::new(
+        json!({
+            "decision": "transform",
+            "transform": {"path": "$policy_target.text", "value": "redacted"}
         })
         .to_string(),
     )
@@ -260,10 +275,7 @@ fn ffi_roundtrip_transforms_policy_target() {
             result["transformed_policy_target"]["text"],
             "Please summarize account [REDACTED]."
         );
-        assert_eq!(
-            result["verdict"]["transform"]["path"],
-            "$policy_target.text"
-        );
+        assert_eq!(result["verdict"]["transform"]["path"], "$target.text");
         assert_eq!(
             result["verdict"]["transform"]["value"],
             "Please summarize account [REDACTED]."
@@ -455,6 +467,45 @@ fn ffi_marks_explicit_null_policy_target_transform() {
         assert_eq!(result["verdict"]["decision"], "transform");
         assert_eq!(result["transformed_policy_target"], Value::Null);
         assert_eq!(result["transformed_policy_target_applied"], true);
+        acs_free_string(out);
+        acs_runtime_free(runtime);
+    }
+}
+
+#[test]
+fn ffi_rejects_legacy_policy_target_transform_root() {
+    unsafe {
+        let manifest = CString::new(BASE_CHAIN_YAML).expect("manifest contains no NUL");
+        let mut err = ptr::null_mut();
+        let builder = acs_builder_from_yaml(manifest.as_ptr(), &mut err);
+        assert!(!builder.is_null(), "builder error: {}", take_err(err));
+        let runtime = build_runtime_from_builder_with_policy(
+            builder,
+            legacy_policy_target_transform_callback,
+        );
+        let request = CString::new(
+            json!({
+                "intervention_point": "input",
+                "snapshot": {"input": {"text": "legacy root"}},
+                "mode": "enforce"
+            })
+            .to_string(),
+        )
+        .expect("request contains no NUL");
+        let out = acs_runtime_evaluate(runtime, request.as_ptr(), &mut err);
+        assert!(!out.is_null(), "evaluate error: {}", take_err(err));
+        let result: Value = serde_json::from_str(
+            CStr::from_ptr(out)
+                .to_str()
+                .expect("runtime output is UTF-8"),
+        )
+        .expect("runtime output is JSON");
+        assert_eq!(result["verdict"]["decision"], "deny");
+        assert_eq!(
+            result["verdict"]["reason"],
+            "runtime_error:transform_invalid"
+        );
+        assert_eq!(result["transformed_policy_target_applied"], false);
         acs_free_string(out);
         acs_runtime_free(runtime);
     }

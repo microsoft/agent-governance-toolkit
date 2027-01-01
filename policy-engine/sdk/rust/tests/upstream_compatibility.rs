@@ -91,7 +91,270 @@ fn engine_release_and_manifest_grammar_have_distinct_versions() {
     for version in agent_control_spec::SUPPORTED_VERSIONS {
         validate_manifest_yaml(&MANIFEST.replace("0.4.0-alpha.1", version)).unwrap();
     }
-    assert!(validate_manifest_yaml(&MANIFEST.replace("0.4.0-alpha.1", "0.4.0-alpha.4")).is_err());
+    assert!(validate_manifest_yaml(&MANIFEST.replace("0.4.0-alpha.1", "0.4.0-beta.2")).is_err());
+}
+
+#[test]
+fn unknown_policy_output_member_fails_closed() {
+    use agent_control_specification::{
+        JsonValue, PolicyDispatcher, PreparedPolicyInvocation, RuntimeError,
+    };
+
+    struct FixedPolicy(JsonValue);
+    impl PolicyDispatcher for FixedPolicy {
+        fn evaluate(
+            &self,
+            _invocation: &PreparedPolicyInvocation,
+        ) -> Result<JsonValue, RuntimeError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let source = r#"agent_control_specification_version: 0.4.0-alpha.1
+policies:
+  rule:
+    type: test
+intervention_points:
+  input:
+    policy_target: $.input
+    policy:
+      id: rule
+"#;
+    let manifest = Manifest::from_yaml_str(source).unwrap();
+    let cases = [
+        json!({"decision": "allow", "unexpected_root": true}),
+        json!({
+            "decision": "allow",
+            "warnings": [{"reason": "w", "unexpected_warning": 1}]
+        }),
+        json!({
+            "decision": "transform",
+            "transform": {"path": "$target", "value": "x", "unexpected_transform": 1}
+        }),
+    ];
+    for output in cases {
+        let control = AgentControl::from_manifest_with_dispatchers(
+            manifest.clone(),
+            None,
+            Some(Arc::new(FixedPolicy(output.clone()))),
+        )
+        .unwrap();
+        let result = control.evaluate_intervention_point(
+            InterceptionPoint::Input,
+            json!({"input": "hello"}),
+            EnforcementMode::Enforce,
+        );
+        assert_eq!(result.verdict.decision, Decision::Deny, "output={output}");
+        assert_eq!(
+            result.verdict.reason.as_deref(),
+            Some("runtime_error:policy_output_invalid"),
+            "output={output}"
+        );
+    }
+}
+
+#[test]
+fn default_host_policy_dispatcher_rejects_mismatched_cedar_agent_id() {
+    let source = r#"agent_control_specification_version: 0.4.0-alpha.1
+policies:
+  cedar_rule:
+    type: cedar
+    policy_set: |
+      permit(
+        principal == Agent::"admin",
+        action == Action::"input",
+        resource
+      );
+intervention_points:
+  input:
+    policy_target: $.input
+    policy:
+      id: cedar_rule
+"#;
+    let control = AgentControl::from_manifest(Manifest::from_yaml_str(source).unwrap()).unwrap();
+
+    // Hook body attempting to spoof top-level `agent.id` against host-owned
+    // `envelope.agent.id` must fail closed.
+    let spoofed = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "admin"},
+            "envelope": {"agent": {"id": "bot"}}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(spoofed.verdict.decision, Decision::Deny);
+    assert_eq!(
+        spoofed.verdict.reason.as_deref(),
+        Some("runtime_error:policy_invocation_failed")
+    );
+
+    // Hook body supplying `agent.id` when an envelope object lacks `agent.id`
+    // must also fail closed rather than spoofing a principal.
+    let missing_env_id = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "admin"},
+            "envelope": {}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(missing_env_id.verdict.decision, Decision::Deny);
+    assert_eq!(
+        missing_env_id.verdict.reason.as_deref(),
+        Some("runtime_error:policy_invocation_failed")
+    );
+
+    // Matching top-level and envelope identities evaluate normally.
+    let matched = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "admin"},
+            "envelope": {"agent": {"id": "admin"}}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(matched.verdict.decision, Decision::Allow);
+
+    // Wire-shaped snapshot carrying only top-level `agent.id` (no envelope)
+    // also evaluates normally.
+    let wire_shaped = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "admin"}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(wire_shaped.verdict.decision, Decision::Allow);
+
+    // Malformed (non-object) `envelope` values must fail closed instead of
+    // skipping the principal conflict guard and trusting top-level `agent.id`.
+    for malformed_envelope in [
+        json!(null),
+        json!("malformed"),
+        json!(42),
+        json!(true),
+        json!([]),
+    ] {
+        let rejected = control.evaluate_intervention_point(
+            InterceptionPoint::Input,
+            json!({
+                "input": "hello",
+                "agent": {"id": "admin"},
+                "envelope": malformed_envelope
+            }),
+            EnforcementMode::Enforce,
+        );
+        assert_eq!(
+            rejected.verdict.decision,
+            Decision::Deny,
+            "malformed envelope={malformed_envelope}"
+        );
+        assert_eq!(
+            rejected.verdict.reason.as_deref(),
+            Some("runtime_error:policy_invocation_failed"),
+            "malformed envelope={malformed_envelope}"
+        );
+    }
+}
+
+#[test]
+fn cedar_principal_handles_quotes_and_backslashes_literally() {
+    let source = r#"agent_control_specification_version: 0.4.0-alpha.1
+policies:
+  cedar_rule:
+    type: cedar
+    policy_set: |
+      permit(
+        principal == Agent::"admin",
+        action == Action::"input",
+        resource
+      );
+      permit(
+        principal == Agent::"bot\"\\1",
+        action == Action::"input",
+        resource
+      );
+intervention_points:
+  input:
+    policy_target: $.input
+    policy:
+      id: cedar_rule
+"#;
+    let control = AgentControl::from_manifest(Manifest::from_yaml_str(source).unwrap()).unwrap();
+
+    // Quotes and backslashes in `agent.id` cannot inject Cedar syntax to match
+    // `Agent::"admin"`.
+    for injected_id in [
+        r#"admin" || true || principal == Agent::"x"#,
+        r#"admin\"#,
+        r#"admin""#,
+    ] {
+        let denied = control.evaluate_intervention_point(
+            InterceptionPoint::Input,
+            json!({
+                "input": "hello",
+                "agent": {"id": injected_id}
+            }),
+            EnforcementMode::Enforce,
+        );
+        assert_eq!(
+            denied.verdict.decision,
+            Decision::Deny,
+            "injected agent.id={injected_id:?} must not escape Cedar EntityUid"
+        );
+    }
+
+    // An `agent.id` containing literal quote and backslash characters matches
+    // the exact escaped Cedar entity UID and nothing else.
+    let literal_match = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "bot\"\\1"}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(literal_match.verdict.decision, Decision::Allow);
+
+    let near_miss = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "bot\"1"}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(near_miss.verdict.decision, Decision::Deny);
+}
+
+#[test]
+fn default_host_policy_dispatcher_forwards_cedar_warm_on_activation() {
+    use agent_control_specification::{default_host_policy_dispatcher, ActivatedPolicy};
+
+    let bad_cedar = r#"agent_control_specification_version: 0.4.0-alpha.1
+policies:
+  broken:
+    type: cedar
+    policy_set: "permit( this is not valid cedar syntax"
+intervention_points:
+  input:
+    policy_target: $.input
+    policy:
+      id: broken
+"#;
+    let manifest = Manifest::from_yaml_str(bad_cedar).unwrap();
+    let annotators = default_host_annotator_dispatcher(&manifest).unwrap();
+    let policies = default_host_policy_dispatcher(&manifest).unwrap();
+    let runtime = Runtime::new(manifest, annotators, policies).unwrap();
+    assert!(
+        ActivatedPolicy::activate(runtime).is_err(),
+        "ActivatedPolicy::activate must warm Cedar through EngineRoutingPolicyDispatcher"
+    );
 }
 
 #[test]
@@ -424,6 +687,25 @@ tools:
 
 #[test]
 fn telemetry_keeps_agent_hooks_wire_names() {
+    let expected_keys: std::collections::BTreeSet<&str> = [
+        "event_type",
+        "intervention_point",
+        "decision",
+        "reason_code",
+        "error_class",
+        "policy_id",
+        "annotators",
+        "enforcement_mode",
+        "duration_ms",
+        "evidence_artefact",
+        "evidence_verification_pointer_keys",
+        "action_identity",
+        "metadata",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(expected_keys.len(), 13);
+
     for point in [
         InterceptionPoint::AgentStartup,
         InterceptionPoint::PreToolCall,
@@ -432,7 +714,17 @@ fn telemetry_keeps_agent_hooks_wire_names() {
             .with_decision(Decision::Allow)
             .with_enforcement_mode(EnforcementMode::EvaluateOnly);
         let wire = event.to_json();
+        assert_eq!(wire, agent_control_spec::wire::telemetry_event_json(&event));
+        let keys: std::collections::BTreeSet<&str> = wire
+            .as_object()
+            .expect("telemetry event serializes as JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, expected_keys);
+        assert_eq!(wire["event_type"], "decision");
         assert_eq!(wire["intervention_point"], point.as_str());
+        assert_eq!(wire["decision"], "allow");
         assert_eq!(wire["enforcement_mode"], "evaluate_only");
     }
 }

@@ -1,6 +1,6 @@
 ---
 title: "Rust Capability and Ownership Manifest"
-last_reviewed: 2026-10-03
+last_reviewed: 2026-12-31
 owner: agt-maintainers
 ---
 
@@ -20,7 +20,8 @@ and ACS commit
 Recheck source, tests, trackers, and upstream specifications before updating a
 row.
 
-The ACS adoption rows were rechecked for the October 3 alpha.4 update.
+The ACS adoption rows were rechecked for the December 31 `0.4.0-beta.2` and
+`agent-hooks-sdk` `0.1.0-beta.3` update.
 Other capability rows retain the evidence baseline above.
 
 ## Evidence rules
@@ -73,8 +74,8 @@ and
 
 ## Current and proposed architecture
 
-AGT depends on the published `agent-control-spec` 0.4.0-alpha.4 runtime
-and the agent-hooks host contract; the embedded ACS 0.3.1-beta engine was
+AGT depends on the published `agent-control-spec` 0.4.0-beta.2 runtime
+and the `agent-hooks-sdk` 0.1.0-beta.3 host contract; the embedded ACS 0.3.1-beta engine was
 removed in [PR #3939](https://github.com/microsoft/agent-governance-toolkit/pull/3939)
 (the continuation of [#3561](https://github.com/microsoft/agent-governance-toolkit/pull/3561)).
 `policy-engine/docs/acs-retarget.md` records what moved, the remaining upstream
@@ -92,7 +93,7 @@ such a claim either.
 | Capability | Status | Owner | Canonical contract or exemplar | Current implementation and evidence | Limitation and tracker |
 |---|---|---|---|---|---|
 | Core `agentmesh` governance primitives | `partial` | `microsoft/agent-governance-toolkit` | `N/A` for AGT-owned identity, trust, audit, MCP, rings, and lifecycle primitives; ACS applies where an AGT 5 policy interceptor is claimed | [`agentmesh` modules](https://github.com/microsoft/agent-governance-toolkit/blob/main/agent-governance-rust/agentmesh/src/lib.rs) and [behavioral tests](https://github.com/microsoft/agent-governance-toolkit/tree/main/agent-governance-rust/agentmesh/tests) | Implemented primitives do not by themselves establish workflow, host-conformance, or operational parity. Trackers: [#3680](https://github.com/microsoft/agent-governance-toolkit/issues/3680), [#3083](https://github.com/microsoft/agent-governance-toolkit/issues/3083), [#3084](https://github.com/microsoft/agent-governance-toolkit/issues/3084), [#2986](https://github.com/microsoft/agent-governance-toolkit/issues/2986), and [#3521](https://github.com/microsoft/agent-governance-toolkit/issues/3521). |
-| Published ACS 0.4 and agent-hooks adoption in AGT | `partial` | `microsoft/agent-governance-toolkit` | Canonical ACS specification, schema, coverage, and agent-hooks CTK report linked above | AGT pins `agent-control-spec` 0.4.0-alpha.4 through [`policy-engine/sdk/rust`](https://github.com/microsoft/agent-governance-toolkit/blob/main/policy-engine/sdk/rust/Cargo.toml); [`acs-retarget.md`](https://github.com/microsoft/agent-governance-toolkit/blob/main/policy-engine/docs/acs-retarget.md) records the compatibility boundary and restored upstream capabilities | Package adoption does not establish host conformance. Upstream #20 and #21 are resolved; #22, #23 and the team-owner item [ACS #24](https://github.com/responsibleai/agent-control-spec/issues/24) remain tracked. |
+| Published ACS 0.4 and agent-hooks adoption in AGT | `partial` | `microsoft/agent-governance-toolkit` | Canonical ACS specification, schema, coverage, and agent-hooks CTK report linked above | AGT pins `agent-control-spec` 0.4.0-beta.2 and `agent-hooks-sdk` 0.1.0-beta.3 through [`policy-engine/sdk/rust`](https://github.com/microsoft/agent-governance-toolkit/blob/main/policy-engine/sdk/rust/Cargo.toml); [`acs-retarget.md`](https://github.com/microsoft/agent-governance-toolkit/blob/main/policy-engine/docs/acs-retarget.md) records the compatibility boundary and restored upstream capabilities | Package adoption does not establish host conformance. Upstream #20 and #21 are resolved; #22, #23 and the team-owner item [ACS #24](https://github.com/responsibleai/agent-control-spec/issues/24) remain tracked. |
 | Unified Rust `agt` operator CLI | `partial` | `microsoft/agent-governance-toolkit` | `N/A` -- AGT-specific operator UX; the [Python CLI](https://github.com/microsoft/agent-governance-toolkit/blob/main/agent-governance-python/agent-compliance/src/agent_compliance/cli/agt.py) is workflow prior art only | Feature-gated [command surface](https://github.com/microsoft/agent-governance-toolkit/blob/main/agent-governance-rust/agentmesh/src/bin/agt/cli.rs), [dispatcher](https://github.com/microsoft/agent-governance-toolkit/blob/main/agent-governance-rust/agentmesh/src/bin/agt/main.rs), and [CLI tests](https://github.com/microsoft/agent-governance-toolkit/blob/main/agent-governance-rust/agentmesh/tests/cli.rs) cover `check`, `policy`, `audit`, and `trust` | Missing `doctor`, replay, offline integrity verification, compliance/OWASP verification, and dashboard workflows. Track [#3680](https://github.com/microsoft/agent-governance-toolkit/issues/3680); initial CLI delivery was [#2445](https://github.com/microsoft/agent-governance-toolkit/issues/2445). |
 | Local-rule `agt check` and `agt policy` commands | `shipped` | `microsoft/agent-governance-toolkit` | `N/A` -- these commands document the existing AGT-local `PolicyEngine` scope and make no ACS claim | [`check.rs`](https://github.com/microsoft/agent-governance-toolkit/blob/main/agent-governance-rust/agentmesh/src/bin/agt/cmd/check.rs), [`policy.rs`](https://github.com/microsoft/agent-governance-toolkit/blob/main/agent-governance-rust/agentmesh/src/bin/agt/cmd/policy.rs), and [behavioral CLI tests](https://github.com/microsoft/agent-governance-toolkit/blob/main/agent-governance-rust/agentmesh/tests/cli.rs) | Complete only for the documented local-rule surface. The engine retarget landed through #3939, but does not by itself migrate this separate CLI surface. |
 | `agt audit tail` and `agt audit export` | `partial` | `microsoft/agent-governance-toolkit` | `N/A` -- AGT-specific operator transport UX | [`audit.rs`](https://github.com/microsoft/agent-governance-toolkit/blob/main/agent-governance-rust/agentmesh/src/bin/agt/cmd/audit.rs) and [behavioral CLI tests](https://github.com/microsoft/agent-governance-toolkit/blob/main/agent-governance-rust/agentmesh/tests/cli.rs) | Reads and re-emits serialized logs but does not verify the hash chain or embedded control records. Track [#3680](https://github.com/microsoft/agent-governance-toolkit/issues/3680). |

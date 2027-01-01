@@ -16,8 +16,8 @@ Moving the engine did not move those host responsibilities out of AGT.
 
 | Surface | Version |
 | --- | --- |
-| `agent-control-spec` Rust dependency | `=0.4.0-alpha.4` |
-| `agent-hooks-sdk` Rust dependency | `=0.1.0-alpha.5` |
+| `agent-control-spec` Rust dependency | `=0.4.0-beta.2` |
+| `agent-hooks-sdk` Rust dependency | `=0.1.0-beta.3` |
 | Existing manifest contract | `0.4.0-alpha.1` |
 | Opt-in annotator dependency contract | `0.5.0-alpha.1` |
 
@@ -69,10 +69,16 @@ possible. Trait re-exports carry their notice in documentation.
 contains only the legacy `0.4.0-alpha.1` contract. Validators use the complete
 list. New callers should do the same.
 
-Manifest paths use `$target`, not `$policy_target`. Agent Hooks still accepts
-the latter on transform paths, but that does not make it a manifest-path
-alias. Legacy host `WARN` and `ESCALATE` enum members remain available where
-the SDK already exposed them. The engine returns only three decisions.
+Manifest paths and engine transform paths use `$target`, not `$policy_target`.
+The upstream engine rejects `$policy_target` transform paths with
+`runtime_error:transform_invalid` (since `0.4.0-beta.1`) and rejects unknown
+root, warning, or transform members in raw policy output with
+`runtime_error:policy_output_invalid` (since `0.4.0-beta.2`).
+Agent Hooks's lower-level path parser still accepts `$policy_target`, so the
+host transform helper retains that compatibility for direct `Verdict` values,
+while engine evaluations enforce `$target`. Legacy host `WARN` and `ESCALATE`
+enum members remain available where the SDK already exposed them. The engine
+returns only three decisions.
 
 ## Backend and host behavior
 
@@ -133,9 +139,10 @@ Alpha.4 restores the URL provenance checks tracked in
 [#20](https://github.com/responsibleai/agent-control-spec/issues/20).
 The upstream loader retains provenance through `extends` and merging. It
 rejects fetched documents that request local files, host environment
-credentials, approval configuration or arbitrary executable Rego queries.
-Bundled annotators also check provenance before reading host credentials.
-Remote bundle and prompt URLs require a pinned manifest chain.
+credentials, approval configuration, `tools` catalog entries or arbitrary
+executable Rego queries. Bundled annotators also check provenance before
+reading host credentials. Remote bundle and prompt URLs require a pinned
+manifest chain.
 
 Keep manifests typed through construction. Serializing a fetched manifest
 and parsing it again as host-authored text loses provenance. A host that
@@ -177,10 +184,11 @@ rewriting fetched content.
 ## What still belongs in AGT
 
 The compatibility layer retains generic bounded YAML-to-JSON tooling,
-overlay checks, source-located OPA artifact diagnostics and legacy telemetry
-projection. Upstream now has bounded typed parsing too, but those APIs do not
-all return the same shape or diagnostics as AGT's tooling. A replacement needs
-behavioral parity, not just a matching function name.
+overlay checks, source-located OPA artifact diagnostics and concrete telemetry
+sinks (`TelemetryEventExt::to_json` delegates to upstream
+`wire::telemetry_event_json`). Upstream now has bounded typed parsing too, but
+those APIs do not all return the same shape or diagnostics as AGT's tooling. A
+replacement needs behavioral parity, not just a matching function name.
 
 Runtime manifest and policy-dispatcher getters avoid duplicate construction
 state. The runtime still has no getter for its annotator dispatcher or limits,
@@ -201,9 +209,12 @@ historical and is not evidence of conformance to the current engine.
 
 ## Publication and provenance
 
-The alpha.4 crate has a trusted-publishing record bound to upstream commit
-`e56d0050c5c1f462be6bde3b389e56ae4f04fdc8`. Its registry checksum is
-`ce7cef7009046fda4752cf68911b6fa4076b6a7dcb5f6e0ef629b45dab7006f8`.
+The `0.4.0-beta.2` crate has a trusted-publishing record bound to upstream
+commit `b11ae38b1bd53d299789c1724f4f94f80a0c6540`. Its registry checksum is
+`4b09b2116194d8c214319cd6dfbb6a5728c99771cb346b26412ed6928405b395`. The paired
+`agent-hooks-sdk` `0.1.0-beta.3` crate is bound to upstream commit
+`f421a599251f5083def0f8bc4f0f59ec69fa1f50` with registry checksum
+`1a634815f39911c36d1abaa9e2aff7e255e5a0d47723005b5d53a66650d0305c`.
 Organization ownership remains tracked in
 [#24](https://github.com/responsibleai/agent-control-spec/issues/24).
 The landed retarget recorded the maintainer's acceptance of the ownership
