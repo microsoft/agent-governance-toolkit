@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-import { readFileSync } from 'fs';
+
+// NOTE: This module is designed to work in Web-standard edge runtimes (e.g., Cloudflare Workers).
+// The core PolicyEngine.evaluate() path has no Node.js dependencies and is portable.
+// Node-specific APIs (loadFromYAML, loadFromJsonFile) are lazy-loaded to avoid import errors
+// in edge environments.
 import {
   PolicyRule,
   Policy,
@@ -17,6 +21,25 @@ import {
   LegacyPolicyDecision,
 } from './types';
 import { extractProtocolFacets } from './protocol-facets';
+
+// Lazy-loaded Node.js helpers for legacy file-loading methods.
+// Only loaded when loadFromYAML/loadFromJSON are called, allowing the core
+// PolicyEngine to work in edge runtimes (e.g., Cloudflare Workers).
+function _loadYamlContent(yamlPath: string): { rules?: PolicyRule[] } {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { readFileSync } = require('fs');
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const yaml = require('js-yaml');
+  const content = readFileSync(yamlPath, 'utf-8');
+  return yaml.load(content, { schema: yaml.JSON_SCHEMA }) as { rules?: PolicyRule[] };
+}
+
+function _loadJsonContent(jsonPath: string): { rules?: PolicyRule[] } {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { readFileSync } = require('fs');
+  const content = readFileSync(jsonPath, 'utf-8');
+  return JSON.parse(content) as { rules?: PolicyRule[] };
+}
 
 export type PolicyDecision = LegacyPolicyDecision;
 
@@ -653,18 +676,23 @@ export class PolicyEngine {
     };
   }
 
-  // ΓöÇΓöÇ Legacy v0.1 API (backward compatible) ΓöÇΓöÇ
+// ΓöÇΓöÇ Legacy v0.1 API (backward compatible) ΓöÇΓöÇ
 
-  /** Load policy rules from a YAML file (legacy flat format). */
-  async loadFromYAML(yamlPath: string): Promise<void> {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const yaml = require('js-yaml');
-    const content = readFileSync(yamlPath, 'utf-8');
-    const doc = yaml.load(content, { schema: yaml.JSON_SCHEMA }) as { rules?: PolicyRule[] };
-    if (doc?.rules && Array.isArray(doc.rules)) {
-      this._legacyRules.push(...doc.rules);
-    }
+/** Load policy rules from a YAML file (legacy flat format). */
+async loadFromYAML(yamlPath: string): Promise<void> {
+  const doc = _loadYamlContent(yamlPath);
+  if (doc?.rules && Array.isArray(doc.rules)) {
+    this._legacyRules.push(...doc.rules);
   }
+}
+
+/** Load policy rules from a JSON file (legacy flat format). */
+async loadFromJSON(jsonPath: string): Promise<void> {
+  const doc = _loadJsonContent(jsonPath);
+  if (doc?.rules && Array.isArray(doc.rules)) {
+    this._legacyRules.push(...doc.rules);
+  }
+}
 
   /**
    * Evaluate using legacy flat rules (v0.1 compatible).

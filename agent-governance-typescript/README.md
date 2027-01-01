@@ -37,6 +37,44 @@ console.log(result.trustScore); // { overall: 0.5, tier: 'Provisional', ... }
 console.log(client.audit.verify()); // true
 ```
 
+## Edge Runtime Compatibility
+
+The SDK is designed to work in **Web-standard edge runtimes** (e.g., Cloudflare Workers, Deno Deploy, Vercel Edge Functions) as well as Node.js.
+
+### Portable APIs
+
+The following APIs have **no Node.js dependencies** and work in any JavaScript runtime:
+
+- `PolicyEngine.evaluate()` — Core policy evaluation
+- `AgentIdentity` — Ed25519 key generation and signing
+- `TrustManager` — Trust scoring and tier evaluation
+- `extractProtocolFacets()` — SQL/K8s protocol facet extraction
+- `PromptDefenseEvaluator` — Prompt injection detection
+- `McpSecurityScanner` — MCP security scanning
+- All protocol facet extractors (`extractSqlFacets`, `extractK8sFacets`)
+
+### Node.js-Only APIs
+
+The following APIs require Node.js and will throw in edge runtimes:
+
+- `loadFromYAML()` — Loads policy from YAML file (requires `fs` and `js-yaml`)
+- `loadFromJSON()` — Loads policy from JSON file (requires `fs`)
+
+Example for portable policy loading:
+
+```typescript
+// Portable: pass policy rules directly
+const engine = new PolicyEngine({
+  rules: [
+    { action: 'data.read', effect: 'allow' },
+    { action: '*', effect: 'deny' },
+  ],
+});
+
+// Edge-compatible evaluation
+const decision = engine.evaluate('data.read', { user: 'alice' });
+```
+
 ## API Reference
 
 ### `AgentIdentity`
