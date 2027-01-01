@@ -230,6 +230,106 @@ intervention_points:
         EnforcementMode::Enforce,
     );
     assert_eq!(wire_shaped.verdict.decision, Decision::Allow);
+
+    // Malformed (non-object) `envelope` values must fail closed instead of
+    // skipping the principal conflict guard and trusting top-level `agent.id`.
+    for malformed_envelope in [
+        json!(null),
+        json!("malformed"),
+        json!(42),
+        json!(true),
+        json!([]),
+    ] {
+        let rejected = control.evaluate_intervention_point(
+            InterceptionPoint::Input,
+            json!({
+                "input": "hello",
+                "agent": {"id": "admin"},
+                "envelope": malformed_envelope
+            }),
+            EnforcementMode::Enforce,
+        );
+        assert_eq!(
+            rejected.verdict.decision,
+            Decision::Deny,
+            "malformed envelope={malformed_envelope}"
+        );
+        assert_eq!(
+            rejected.verdict.reason.as_deref(),
+            Some("runtime_error:policy_invocation_failed"),
+            "malformed envelope={malformed_envelope}"
+        );
+    }
+}
+
+#[test]
+fn cedar_principal_handles_quotes_and_backslashes_literally() {
+    let source = r#"agent_control_specification_version: 0.4.0-alpha.1
+policies:
+  cedar_rule:
+    type: cedar
+    policy_set: |
+      permit(
+        principal == Agent::"admin",
+        action == Action::"input",
+        resource
+      );
+      permit(
+        principal == Agent::"bot\"\\1",
+        action == Action::"input",
+        resource
+      );
+intervention_points:
+  input:
+    policy_target: $.input
+    policy:
+      id: cedar_rule
+"#;
+    let control = AgentControl::from_manifest(Manifest::from_yaml_str(source).unwrap()).unwrap();
+
+    // Quotes and backslashes in `agent.id` cannot inject Cedar syntax to match
+    // `Agent::"admin"`.
+    for injected_id in [
+        r#"admin" || true || principal == Agent::"x"#,
+        r#"admin\"#,
+        r#"admin""#,
+    ] {
+        let denied = control.evaluate_intervention_point(
+            InterceptionPoint::Input,
+            json!({
+                "input": "hello",
+                "agent": {"id": injected_id}
+            }),
+            EnforcementMode::Enforce,
+        );
+        assert_eq!(
+            denied.verdict.decision,
+            Decision::Deny,
+            "injected agent.id={injected_id:?} must not escape Cedar EntityUid"
+        );
+    }
+
+    // An `agent.id` containing literal quote and backslash characters matches
+    // the exact escaped Cedar entity UID and nothing else.
+    let literal_match = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "bot\"\\1"}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(literal_match.verdict.decision, Decision::Allow);
+
+    let near_miss = control.evaluate_intervention_point(
+        InterceptionPoint::Input,
+        json!({
+            "input": "hello",
+            "agent": {"id": "bot\"1"}
+        }),
+        EnforcementMode::Enforce,
+    );
+    assert_eq!(near_miss.verdict.decision, Decision::Deny);
 }
 
 #[test]
@@ -587,6 +687,25 @@ tools:
 
 #[test]
 fn telemetry_keeps_agent_hooks_wire_names() {
+    let expected_keys: std::collections::BTreeSet<&str> = [
+        "event_type",
+        "intervention_point",
+        "decision",
+        "reason_code",
+        "error_class",
+        "policy_id",
+        "annotators",
+        "enforcement_mode",
+        "duration_ms",
+        "evidence_artefact",
+        "evidence_verification_pointer_keys",
+        "action_identity",
+        "metadata",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(expected_keys.len(), 13);
+
     for point in [
         InterceptionPoint::AgentStartup,
         InterceptionPoint::PreToolCall,
@@ -595,7 +714,17 @@ fn telemetry_keeps_agent_hooks_wire_names() {
             .with_decision(Decision::Allow)
             .with_enforcement_mode(EnforcementMode::EvaluateOnly);
         let wire = event.to_json();
+        assert_eq!(wire, agent_control_spec::wire::telemetry_event_json(&event));
+        let keys: std::collections::BTreeSet<&str> = wire
+            .as_object()
+            .expect("telemetry event serializes as JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, expected_keys);
+        assert_eq!(wire["event_type"], "decision");
         assert_eq!(wire["intervention_point"], point.as_str());
+        assert_eq!(wire["decision"], "allow");
         assert_eq!(wire["enforcement_mode"], "evaluate_only");
     }
 }

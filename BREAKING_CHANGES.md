@@ -32,13 +32,18 @@ host SDK signatures, but tightens several runtime validation and security rules:
 - **Cedar principal resolution, conflict guard, and caching.** The bundled Cedar
   dispatcher now accepts wire-shaped snapshots carrying top-level `agent.id`
   (falling back to `envelope.agent.id`), and AGT's host policy router fails
-  closed with `runtime_error:policy_invocation_failed` if both are present and
-  differ so hook bodies cannot override the host-owned envelope identity.
-  `EngineRoutingPolicyDispatcher` forwards `PolicyDispatcher::warm`, so callers
-  using `ActivatedPolicy` fail on malformed Cedar policies at activation;
-  `AgentControl` builds a plain `Runtime` and continues to parse Cedar
-  policy/entities/schema files on the first decision, caching them until the
-  control is rebuilt.
+  closed with `runtime_error:policy_invocation_failed` when `envelope` is
+  non-object or when both identities are present and differ so hook bodies
+  cannot override the host-owned envelope identity. The policy dispatcher
+  returned by `default_host_policy_dispatcher` forwards `PolicyDispatcher::warm`,
+  so callers activating through `ActivatedPolicy::activate_with` (passing
+  `default_host_policy_dispatcher`) fail on malformed Cedar policies at
+  activation while preserving AGT's Cedar principal conflict guard; note that
+  `ActivatedPolicy::activate_from_path`, `ActivatedPolicy::activate_manifest`,
+  and `ActivatedPolicy::activate_from_memory` use upstream's default dispatcher
+  and therefore bypass AGT's Cedar principal conflict guard. `AgentControl`
+  builds a plain `Runtime` and continues to parse Cedar policy/entities/schema
+  files on the first decision, caching them until the control is rebuilt.
 - **Opt-in in-process Rego and direct `agent-hooks-sdk` callers.** Enabling the
   opt-in `rego` feature now shadows the nondeterministic Rego builtins for
   current time, random integers, UUID generation, and OPA runtime info (default
@@ -53,11 +58,14 @@ host SDK signatures, but tightens several runtime validation and security rules:
 transform paths to `$target`, remove extra non-schema keys from raw policy
 outputs, stop matching raw HTTP response body text or long detail strings in
 `annotation_failed` diagnostics, move `tools` declarations out of fetched
-manifests (for `from_url`, use a local root manifest that `extends` the URL via
-`from_path`), restate identical intervention-point definitions across `extends`
-overlays, send matching `agent.id` (or omit `agent.id` from startup metadata)
-when evaluating Cedar with an AGT envelope, and rebuild `AgentControl` when
-updating Cedar entity or schema files on disk.
+manifests (if migrating from `from_url` to a local root manifest that `extends`
+the remote URL via `from_path`, note that `from_path` does not apply
+`from_url`'s destination/SSRF guard or forced zero-redirect budget — pin the
+remote manifest's SHA-256, set `max_manifest_url_redirects = 0`, and enforce
+network egress controls), restate identical intervention-point definitions
+across `extends` overlays, send matching `agent.id` (or omit `agent.id` from
+startup metadata) when evaluating Cedar with an AGT envelope, and rebuild
+`AgentControl` when updating Cedar entity or schema files on disk.
 
 ---
 

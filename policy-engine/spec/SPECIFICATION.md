@@ -308,18 +308,17 @@ A `cedar` policy targets the Cedar policy language (`https://www.cedarpolicy.com
 | `policy_path` | exactly one of `policy_set` or `policy_path` | string | Filesystem path to a `.cedar` policy file or directory. |
 | `entities_path` | no | string | Path to a Cedar entities JSON file. |
 | `schema_path` | no | string | Path to a Cedar schema JSON file. |
-| `query` | no | object | Cedar request template described below. |
 
-A binding MAY add `principal`, `action`, `resource`, and `context` accessors that build the Cedar `Request` from the policy input. The Cedar runtime requires a `Request{principal, action, resource, context}`. The default mapping when no explicit binding is given is the following.
+The Cedar runtime builds a fixed `Request{principal, action, resource, context}` from the policy input using the following mapping. Cedar policy definitions MUST NOT declare `query`, and Cedar bindings MUST NOT declare `query` or extra fields; either MUST fail closed with `runtime_error:manifest_invalid`.
 
 | Cedar field | Policy input source | Type |
 | --- | --- | --- |
-| `principal` | `$pi.snapshot.agent.id` (wire shape) or `$pi.snapshot.envelope.agent.id` (AGT shape) resolved to `Agent::"<id>"`; AGT's default host policy router rejects snapshots where both are present and differ | `Agent` entity |
+| `principal` | `$pi.snapshot.agent.id` (wire shape) or `$pi.snapshot.envelope.agent.id` (AGT shape) resolved to `Agent::"<id>"`; AGT's default host policy router rejects snapshots with a non-object `envelope` or where both are present and differ | `Agent` entity |
 | `action` | The intervention point name mapped as `Action::"<ip>"` | `Action` entity |
 | `resource` | `$pi.tool` projected as `Tool::"<name>"` at tool intervention points, otherwise `$pi.policy_target` projected as `PolicyTarget::"<kind>"` | entity |
 | `context` | `$pi.snapshot` (including `envelope`), plus each `$pi.annotations` entry keyed as `annotations.<name>` | record |
 
-Hosts MAY override the mapping through the `query` member on either the policy definition or the binding. The source paths match the `envelope` shape in [`spec/agt/AGT-SNAPSHOT-1.0.md`](agt/AGT-SNAPSHOT-1.0.md).
+The source paths match the `envelope` shape in [`spec/agt/AGT-SNAPSHOT-1.0.md`](agt/AGT-SNAPSHOT-1.0.md).
 
 Cedar's authorization result maps to a verdict. `Allow` maps to an `allow` verdict. `Deny` maps to a `deny` verdict whose `reason` is the first contributing policy id. A Cedar policy author MAY produce `warn`, `escalate`, or `transform` by attaching an `advice` annotation whose JSON matches this shape.
 
@@ -332,7 +331,7 @@ Cedar's authorization result maps to a verdict. `Allow` maps to an `allow` verdi
 }
 ```
 
-The dispatcher extracts the advice, validates it against [`spec/schema/cedar_advice.schema.json`](schema/cedar_advice.schema.json), and produces the corresponding verdict. Advice that does not match the schema MUST fail closed with `runtime_error:policy_output_invalid`. A `transform` advice without a `transform` body MUST fail closed with `runtime_error:transform_invalid`, and a `transform` advice whose `path` is outside `$target` MUST fail closed with `runtime_error:transform_target_forbidden`.
+The dispatcher extracts the advice, validates it against [`spec/schema/cedar_advice.schema.json`](schema/cedar_advice.schema.json), and produces the corresponding verdict. Advice that does not match the schema, including a `transform` advice without a `transform` body, MUST fail closed with `runtime_error:policy_output_invalid`, and a `transform` advice whose `path` is outside `$target` MUST fail closed with `runtime_error:transform_target_forbidden`.
 
 The runtime offers an optional bundled `cedar` dispatcher that links the Cedar Rust crate when the `cedar` build feature is enabled. A host MAY supply its own dispatcher instead. A dispatcher error MUST fail closed with `runtime_error:policy_invocation_failed`.
 
@@ -395,7 +394,7 @@ A `transform` verdict carries a single replacement that applies to the policy ta
 
 The runtime resolves `path` against the current policy target and replaces the value at that location with `value`. The transformation is confined to the policy target. The runtime MUST NOT change the snapshot, the annotations, the projected tool, or any host state.
 
-A `transform` whose `path` uses the retired `$policy_target` root MUST fail closed with `runtime_error:transform_invalid`, and any other `transform` whose `path` is rooted outside `$target` MUST fail closed with `runtime_error:transform_target_forbidden`. A `transform` whose `path` cannot be parsed, whose `path` does not resolve against the policy target, whose `value` cannot be set because of a path type mismatch, or whose `value` member is missing MUST fail closed with `runtime_error:transform_invalid`.
+A `transform` whose `path` uses the retired `$policy_target` root or cannot be parsed MUST fail closed with `runtime_error:transform_invalid`, and any other `transform` whose `path` is rooted outside `$target` MUST fail closed with `runtime_error:transform_target_forbidden`. A `transform` whose body is not an object or whose `path` or `value` member is missing MUST fail closed with `runtime_error:policy_output_invalid`. When the host validates or applies a `transform` against the policy target, a `path` that does not resolve or whose `value` cannot be set because of a path type mismatch MUST fail closed with `host_error:transform_invalid`.
 
 In `enforce` mode the host applies the transform and the result is the transformed policy target. In `evaluate_only` mode the host validates the transform but applies none and returns no transformed policy target, so a shadow run surfaces a transform that could not resolve rather than hiding it until the first enforced request.
 

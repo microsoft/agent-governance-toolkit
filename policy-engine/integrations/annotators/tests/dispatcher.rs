@@ -293,10 +293,10 @@ fn error_status_redacts_response_body() {
 }
 
 #[test]
-fn endpoint_refuses_redirects_without_forwarding_auth_header() {
+fn classifier_refuses_redirects_without_forwarding_auth_header() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc, Arc,
     };
     use std::time::Duration;
 
@@ -313,15 +313,18 @@ fn endpoint_refuses_redirects_without_forwarding_auth_header() {
         .expect("nonblocking redirect listener");
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop);
+    let (origin_tx, origin_rx) = mpsc::channel();
     let location = format!("http://{target_addr}/steal");
     let handle = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !stop_worker.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
             match redirect_listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                    let _ = read_request_raw(&mut stream);
+                    let raw = read_request_raw(&mut stream);
+                    let _ = origin_tx.send(raw);
                     let response = format!(
                         "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     );
@@ -338,18 +341,28 @@ fn endpoint_refuses_redirects_without_forwarding_auth_header() {
 
     std::env::set_var("ACS_REDIRECT_TEST_KEY", "secret-redirect-token");
     let annotator = invocation(&[
-        ("type", json!("endpoint")),
+        ("type", json!("classifier")),
         ("from", json!("$target.text")),
         ("url", json!(format!("http://{redirect_addr}/check"))),
         ("api_key_env", json!("ACS_REDIRECT_TEST_KEY")),
         ("api_key_header", json!("Ocp-Apim-Subscription-Key")),
     ]);
 
-    let result = EndpointAnnotator::new().dispatch("metadata", &annotator, &input());
+    let result = ClassifierAnnotator::new().dispatch("classifier", &annotator, &input());
     stop.store(true, Ordering::Release);
     handle.join().expect("redirect server thread");
 
+    let origin_request = origin_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("origin redirect server must receive the initial request")
+        .to_lowercase();
+    assert!(
+        origin_request.contains("ocp-apim-subscription-key: secret-redirect-token"),
+        "origin server must receive the configured auth header, got: {origin_request}"
+    );
+
     let error = result.expect_err("3xx redirect must fail closed");
+    assert_eq!(error.reason(), "runtime_error:annotation_failed");
     assert!(
         error.to_string().contains("302"),
         "redirect error should report status 302, got: {error}"

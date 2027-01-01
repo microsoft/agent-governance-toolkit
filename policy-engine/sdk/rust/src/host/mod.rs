@@ -123,13 +123,17 @@ impl PolicyDispatcher for EngineRoutingPolicyDispatcher {
             agent_control_spec::PreparedPolicyInvocation::Cedar(cedar) => {
                 // Upstream 0.4.0-beta.1 reads top-level `snapshot.agent.id`
                 // before `snapshot.envelope.agent.id`. Whenever an AGT host
-                // `envelope` object is present, reject any top-level `agent.id`
-                // that does not match `envelope.agent.id` so hook body metadata
-                // cannot override or supply a principal when the envelope owns
-                // host identity.
+                // `envelope` key is present, require it to be a JSON object and
+                // reject any top-level `agent.id` that does not match
+                // `envelope.agent.id` so hook body metadata cannot override or
+                // supply a principal when the envelope owns host identity.
                 if let Some(snapshot) = cedar.input.get("snapshot").and_then(JsonValue::as_object) {
-                    if let Some(envelope) = snapshot.get("envelope").and_then(JsonValue::as_object)
-                    {
+                    if let Some(envelope_value) = snapshot.get("envelope") {
+                        let Some(envelope) = envelope_value.as_object() else {
+                            return Err(RuntimeError::PolicyInvocationFailed(
+                                "snapshot envelope must be a JSON object".to_string(),
+                            ));
+                        };
                         let body_id = snapshot
                             .get("agent")
                             .and_then(JsonValue::as_object)
@@ -274,7 +278,7 @@ fn is_blocked_fetch_ip(ip: std::net::IpAddr) -> bool {
 /// Other names are not resolved here. A name that resolves into a blocked
 /// range, and DNS rebinding between this check and the connect, need a
 /// resolution-time check inside the fetcher, which `agent-control-spec`
-/// 0.4.0-alpha.3 does not expose (upstream issue #20).
+/// 0.4.0-beta.2 does not expose (upstream issue #20).
 fn is_blocked_fetch_name(domain: &str) -> bool {
     let name = domain.trim_end_matches('.').to_ascii_lowercase();
     name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local")
