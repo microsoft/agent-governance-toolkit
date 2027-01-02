@@ -10,6 +10,10 @@ Each file in this directory is a self-contained policy configuration that demons
 2. **Copy** the file into your own project (or reference it by path) and edit the rules, thresholds, and matchers to fit your requirements.
 3. **Load** the policy into an agent workflow via the governance runtime. The [Quickstart](../quickstart/) shows runnable end-to-end examples that consume policies from this directory.
 
+## Sector examples
+
+- [Critical infrastructure](critical-infrastructure/) — work order, fact and reach checks for small water and telecom operators
+
 ## Policy format
 
 All files here follow the schema defined in [`policy-engine/spec`](../../policy-engine/spec/). Refer to that spec for the full list of supported fields, matchers, and enforcement actions.
