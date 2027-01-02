@@ -1,0 +1,28 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+#
+# Starter policy for an agent that helps a small rural telecom operator.
+# The rules are in rego/. The README lists what the host must supply.
+agent_control_specification_version: 0.4.0-alpha.1
+metadata:
+  name: rural-telecom
+  version: "1.0"
+extends: []
+policies:
+  rural_telecom:
+    type: rego
+    bundle: rego
+    query: data.agt.examples.critical_infrastructure.rural_telecom.result
+intervention_points:
+  input:
+    policy_target: $.input.body
+    policy:
+      id: rural_telecom
+  output:
+    policy_target: $.output.content
+    policy:
+      id: rural_telecom
+  pre_tool_call:
+    policy_target: $.tool_call.args
+    policy:
+      id: rural_telecom
